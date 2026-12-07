@@ -1,0 +1,19 @@
+{
+  "policy": "pg_aempc",
+  "total_reward": -1.8366222719450889,
+  "total_steps": 864,
+  "avg_reward": -0.0021257202221586675,
+  "avg_occupancy": 9.82638888888889,
+  "avg_zone_temp": 294.7745768802311,
+  "productivity_weight": 0.6,
+  "energy_weight": 0.2,
+  "carbon_weight": 0.2,
+  "total_normalized_productivity_regret": -0.9943411213171203,
+  "total_normalized_energy_cost": 2.2910058495908743,
+  "total_normalized_carbon_emission": 3.9090821147146926,
+  "seconds_per_step": 0.253639805648062,
+  "n_discrete_action": 7,
+  "n_continuous_action": 128,
+  "num_zone_temp_features": 54,
+  "num_ahus": 6
+}

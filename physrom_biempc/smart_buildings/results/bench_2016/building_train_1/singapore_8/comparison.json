@@ -1,0 +1,40 @@
+{
+  "pg_aempc": {
+    "policy": "pg_aempc",
+    "total_reward": -17.247617674380308,
+    "total_steps": 2016,
+    "avg_reward": -0.008555365909910868,
+    "avg_occupancy": 15.634424603174603,
+    "avg_zone_temp": 297.41162170618907,
+    "productivity_weight": 0.6,
+    "energy_weight": 0.2,
+    "carbon_weight": 0.2,
+    "total_normalized_productivity_regret": -6.036810171081015,
+    "total_normalized_energy_cost": 54.815151784103364,
+    "total_normalized_carbon_emission": 13.31250594737503,
+    "seconds_per_step": 0.3122387910409579,
+    "n_discrete_action": 5,
+    "n_continuous_action": 92,
+    "num_zone_temp_features": 39,
+    "num_ahus": 4
+  },
+  "pid_water": {
+    "policy": "pid_water",
+    "total_reward": -73.34149621709366,
+    "total_steps": 2016,
+    "avg_reward": -0.036379710425145664,
+    "avg_occupancy": 15.634424603174603,
+    "avg_zone_temp": 297.26160434422246,
+    "productivity_weight": 0.6,
+    "energy_weight": 0.2,
+    "carbon_weight": 0.2,
+    "total_normalized_productivity_regret": -77.03589306431604,
+    "total_normalized_energy_cost": 105.87921424943488,
+    "total_normalized_carbon_emission": 29.72058746899711,
+    "seconds_per_step": 0.18689429121358053,
+    "n_discrete_action": 5,
+    "n_continuous_action": 92,
+    "num_zone_temp_features": 39,
+    "num_ahus": 4
+  }
+}
