@@ -203,7 +203,7 @@ def build_index_maps(
         if oat_norm_key and oat_norm_key in obs_norm:
             oat_m, oat_s = _get_obs_norm(obs_norm, oat_norm_key)
         else:
-            oat_m, oat_s = _get_obs_norm(obs_norm, "outside_air_temperature_sensor")
+            oat_m, oat_s = 0.0, 1.0
         obs_ahu_oat_mean[ahu_index] = oat_m
         obs_ahu_oat_std[ahu_index] = oat_s
         obs_ahu_flow_idx[ahu_index] = field_idx.get(

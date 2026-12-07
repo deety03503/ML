@@ -1312,6 +1312,17 @@ class PhysROMUnitTests(unittest.TestCase):
         self.assertAlmostEqual(dec.t_water_k, 324.0, places=5)
         self.assertAlmostEqual(dec.num_occupants, 3.0, places=5)
 
+        # Unused unprefixed OAT key in obs_norm MUST NOT corrupt raw ahs_ahu_i OAT values
+        meta_raw_oat = make_metadata(zone_count=4, ahu_count=2)
+        meta_raw_oat["observation_normalization_metadata"]["outside_air_temperature_sensor"] = {
+            "sample_mean": 290.0,
+            "sample_std": 10.0,
+        }
+        idx_raw_oat = build_index_maps(meta_raw_oat, None)
+        obs_raw_oat = make_observation(meta_raw_oat, t_zone_k=295.0, t_out_k=272.55)
+        dec_raw_oat, _ = decode_observation(obs_raw_oat, idx_raw_oat, step_count=0)
+        np.testing.assert_allclose(dec_raw_oat.ahu_oats_k, np.asarray([272.55, 272.55]), atol=1.0e-4)
+
         # 2. _block_forecast integrates comfort/occupancy across block boundaries without aliasing
         fc_trans = make_forecast(zones=4, t_out=290.0, comfort_active=False, n_occ=0.0, ahu_count=2)
         comf_arr = np.zeros(288, dtype=bool)
