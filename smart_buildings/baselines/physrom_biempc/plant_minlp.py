@@ -1062,37 +1062,54 @@ def _solve_multi_dp_all_ahus_micro_de_2d(
         t_ret_k[a_i] = 0.5 * float(t_ret_init) + 0.5 * local_ret
 
     cold_mix = 0.70 * t_ret_k + 0.30 * t_out <= SUPPLY_AIR_MIN_K
+    compress_dp = (
+        n_dp > 2
+        and float(dp_candidates[0]) <= 0.0
+        and bool(np.all(dp_candidates[1:] > 0.0))
+    )
+    if compress_dp:
+        dp_geom = math.sqrt(
+            float(np.min(dp_candidates[1:]) * np.max(dp_candidates[1:]))
+        )
+        de_dp = np.asarray([float(dp_candidates[0]), dp_geom], dtype=np.float64)
+        de_pi = np.asarray(
+            [float(pi_coils[0]), float(np.mean(pi_coils[1:]))], dtype=np.float64
+        )
+    else:
+        de_dp = dp_candidates
+        de_pi = pi_coils
+    n_de = de_dp.size
 
     if np.all(cold_mix):
         p_base = np.linspace(AHU_MIN_SP_PA, AHU_MAX_SP_PA, 5, dtype=np.float64)
-        p_grid = np.broadcast_to(p_base[None, :, None], (n_dp, 5, k_count)).reshape(n_dp * 5, k_count)
-        t_grid = np.full((n_dp * 5, k_count), SUPPLY_AIR_MAX_K, dtype=np.float64)
-        dp_rep5 = np.repeat(dp_candidates, 5)
-        pi_rep5 = np.repeat(pi_coils, 5)
+        p_grid = np.broadcast_to(p_base[None, :, None], (n_de, 5, k_count)).reshape(n_de * 5, k_count)
+        t_grid = np.full((n_de * 5, k_count), SUPPLY_AIR_MAX_K, dtype=np.float64)
+        dp_rep5 = np.repeat(de_dp, 5)
+        pi_rep5 = np.repeat(de_pi, 5)
         objs_5, *_ = _evaluate_all_ahus_population(
             t_grid, p_grid, t_ret_k, dp_rep5, pi_rep5, t_out, t_hw_now,
             est, params, geom, costate, fc, idx, cfg, precomp,
         )
-        objs_dp5k = objs_5.reshape(n_dp, 5, k_count)
+        objs_dp5k = objs_5.reshape(n_de, 5, k_count)
         best_i = np.argmin(objs_dp5k, axis=1)
-        dp_idx = np.arange(n_dp)[:, None]
+        dp_idx = np.arange(n_de)[:, None]
         k_idx = np.arange(k_count)[None, :]
         best_p = p_base[best_i].copy()
         best_f = objs_dp5k[dp_idx, best_i, k_idx].copy()
         p_left = np.maximum(AHU_MIN_SP_PA, best_p - 200.0)
         p_right = np.minimum(AHU_MAX_SP_PA, best_p + 200.0)
-        t_pair = np.full((n_dp * 2, k_count), SUPPLY_AIR_MAX_K, dtype=np.float64)
-        dp_rep2 = np.repeat(dp_candidates, 2)
-        pi_rep2 = np.repeat(pi_coils, 2)
+        t_pair = np.full((n_de * 2, k_count), SUPPLY_AIR_MAX_K, dtype=np.float64)
+        dp_rep2 = np.repeat(de_dp, 2)
+        pi_rep2 = np.repeat(de_pi, 2)
         for _ in range(cfg.vav_damper_refine_iters):
             p1 = p_left + 0.382 * (p_right - p_left)
             p2 = p_left + 0.618 * (p_right - p_left)
-            p_pair = np.stack((p1, p2), axis=1).reshape(n_dp * 2, k_count)
+            p_pair = np.stack((p1, p2), axis=1).reshape(n_de * 2, k_count)
             r_objs, *_ = _evaluate_all_ahus_population(
                 t_pair, p_pair, t_ret_k, dp_rep2, pi_rep2, t_out, t_hw_now,
                 est, params, geom, costate, fc, idx, cfg, precomp,
             )
-            r_dp2k = r_objs.reshape(n_dp, 2, k_count)
+            r_dp2k = r_objs.reshape(n_de, 2, k_count)
             left_win = r_dp2k[:, 0, :] <= r_dp2k[:, 1, :]
             p_right = np.where(left_win, p2, p_right)
             p_left = np.where(left_win, p_left, p1)
@@ -1101,8 +1118,8 @@ def _solve_multi_dp_all_ahus_micro_de_2d(
             imp = cand_f < best_f
             best_f = np.where(imp, cand_f, best_f)
             best_p = np.where(imp, cand_p, best_p)
-        t_sp_opt = np.full((n_dp, k_count), SUPPLY_AIR_MAX_K, dtype=np.float64)
-        p_st_opt = best_p
+        t_sp_de = np.full((n_de, k_count), SUPPLY_AIR_MAX_K, dtype=np.float64)
+        p_st_de = best_p
     else:
         pop_size = max(2, int(cfg.micro_de_pop))
         t_mix_free = 0.70 * t_ret_k + 0.30 * t_out
@@ -1146,14 +1163,14 @@ def _solve_multi_dp_all_ahus_micro_de_2d(
                 AHU_MIN_SP_PA, AHU_MAX_SP_PA, min(5, pop_size)
             )[:, None]
 
-        pop_t = np.broadcast_to(init_t[None, :, :], (n_dp, pop_size, k_count)).copy()
-        pop_p = np.broadcast_to(init_p[None, :, :], (n_dp, pop_size, k_count)).copy()
-        dp_rep = np.repeat(dp_candidates, pop_size)
-        pi_rep = np.repeat(pi_coils, pop_size)
+        pop_t = np.broadcast_to(init_t[None, :, :], (n_de, pop_size, k_count)).copy()
+        pop_p = np.broadcast_to(init_p[None, :, :], (n_de, pop_size, k_count)).copy()
+        dp_rep = np.repeat(de_dp, pop_size)
+        pi_rep = np.repeat(de_pi, pop_size)
 
         fit_flat, *_ = _evaluate_all_ahus_population(
-            pop_t.reshape(n_dp * pop_size, k_count),
-            pop_p.reshape(n_dp * pop_size, k_count),
+            pop_t.reshape(n_de * pop_size, k_count),
+            pop_p.reshape(n_de * pop_size, k_count),
             t_ret_k,
             dp_rep,
             pi_rep,
@@ -1168,11 +1185,11 @@ def _solve_multi_dp_all_ahus_micro_de_2d(
             cfg,
             precomp,
         )
-        fitness = fit_flat.reshape(n_dp, pop_size, k_count)
+        fitness = fit_flat.reshape(n_de, pop_size, k_count)
 
         pbest_count = max(2, int(math.ceil(0.2 * pop_size)))
         ind_idx = np.arange(pop_size)
-        dp_grid = np.arange(n_dp)[:, None, None]
+        dp_grid = np.arange(n_de)[:, None, None]
         k_grid = np.arange(k_count)[None, None, :]
 
         for generation in range(cfg.micro_de_gens):
@@ -1220,8 +1237,8 @@ def _solve_multi_dp_all_ahus_micro_de_2d(
                     trial_p[:, ind, :] = mut_p[:, ind, :]
 
             tfit_flat, *_ = _evaluate_all_ahus_population(
-                trial_t.reshape(n_dp * pop_size, k_count),
-                trial_p.reshape(n_dp * pop_size, k_count),
+                trial_t.reshape(n_de * pop_size, k_count),
+                trial_p.reshape(n_de * pop_size, k_count),
                 t_ret_k,
                 dp_rep,
                 pi_rep,
@@ -1236,17 +1253,28 @@ def _solve_multi_dp_all_ahus_micro_de_2d(
                 cfg,
                 precomp,
             )
-            trial_fit = tfit_flat.reshape(n_dp, pop_size, k_count)
+            trial_fit = tfit_flat.reshape(n_de, pop_size, k_count)
             imp = trial_fit <= fitness
             pop_t = np.where(imp, trial_t, pop_t)
             pop_p = np.where(imp, trial_p, pop_p)
             fitness = np.where(imp, trial_fit, fitness)
 
         best_row = np.argmin(fitness, axis=1)
-        dp_2d = np.arange(n_dp)[:, None]
+        dp_2d = np.arange(n_de)[:, None]
         k_2d = np.arange(k_count)[None, :]
-        t_sp_opt = pop_t[dp_2d, best_row, k_2d]
-        p_st_opt = pop_p[dp_2d, best_row, k_2d]
+        t_sp_de = pop_t[dp_2d, best_row, k_2d]
+        p_st_de = pop_p[dp_2d, best_row, k_2d]
+
+    if compress_dp:
+        t_sp_opt = np.empty((n_dp, k_count), dtype=np.float64)
+        p_st_opt = np.empty((n_dp, k_count), dtype=np.float64)
+        t_sp_opt[0] = t_sp_de[0]
+        p_st_opt[0] = p_st_de[0]
+        t_sp_opt[1:] = t_sp_de[1]
+        p_st_opt[1:] = p_st_de[1]
+    else:
+        t_sp_opt = t_sp_de
+        p_st_opt = p_st_de
 
     t_ret_fp = np.broadcast_to(t_ret_k[None, :], (n_dp, k_count)).copy()
     n_fp = max(1, int(cfg.recirc_fp_iters) + 1)
@@ -1437,10 +1465,12 @@ def solve_exact_bilinear_plant_minlp(
         compute_heat_mask=True,
     )
 
-    heating_possible = (
-        dec.t_water_k > SUPPLY_AIR_MIN_K + 0.5
-        and precomp.zone_needs_heat is not None
-        and bool(np.any(precomp.zone_needs_heat))
+    heating_possible = dec.t_water_k > SUPPLY_AIR_MIN_K + 0.5 and (
+        not cfg.enable_heating_pruning
+        or (
+            precomp.zone_needs_heat is not None
+            and bool(np.any(precomp.zone_needs_heat))
+        )
     )
     previous_temp = (
         prev_plant.ahu_t_sp_k.copy()

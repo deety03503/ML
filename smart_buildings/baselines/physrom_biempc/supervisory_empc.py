@@ -160,9 +160,11 @@ def refresh_lti_ops_24h(
         for blk_idx, (start, end) in enumerate(zip(starts, ends)):
             s_block[:, :, blk_idx] = np.sum(k_q[:, :, start:end], axis=2)
 
+        s_scale = np.maximum(s_block[:, 0, 0], 1.0e-8)
+        s_tilde = s_block / s_scale[:, None, None]
         normal = np.eye(blocks, dtype=np.float64)[None, :, :] + (
             cfg.admm_rho_z / max(cfg.admm_rho_q, 1.0e-8)
-        ) * (np.swapaxes(s_block, -1, -2) @ s_block)
+        ) * (np.swapaxes(s_tilde, -1, -2) @ s_tilde)
         try:
             m0_inv = np.linalg.inv(normal)
         except np.linalg.LinAlgError:
@@ -710,10 +712,9 @@ def _solve_continuous_schedule(
     if z.shape != (idx.K, blocks):
         z = np.zeros((idx.K, blocks), dtype=np.float64)
 
-    q = np.clip(warm_state.q_prev, -1.0e5, 1.0e5).copy()
-    if q.shape != (zones, blocks):
-        q = np.zeros((zones, blocks), dtype=np.float64)
-    q_aux = q.copy()
+    q_init = np.clip(warm_state.q_prev, -1.0e5, 1.0e5).copy()
+    if q_init.shape != (zones, blocks):
+        q_init = np.zeros((zones, blocks), dtype=np.float64)
 
     t_hw = np.full(blocks + 1, dec.t_water_k, dtype=np.float64)
     if warm_state.t_hw_prev.shape == t_hw.shape:
@@ -748,8 +749,16 @@ def _solve_continuous_schedule(
             ahu_coeff[ahu] = sizes * data["lambda_elec"] * (18.271 * max(1, z_slice.size))
 
     if zones > 0:
-        s_blk_t = np.swapaxes(ops.S_blk, -1, -2)
-        t_pred = t_free + (ops.S_blk @ q[..., None])[..., 0]
+        s_scale = np.maximum(ops.S_blk[:, 0, 0], 1.0e-8)
+        inv_s_scale = 1.0 / s_scale
+        s_tilde = ops.S_blk * inv_s_scale[:, None, None]
+        s_tilde_t = np.swapaxes(s_tilde, -1, -2)
+        u_var = q_init * s_scale[:, None]
+        u_aux = u_var.copy()
+        c_heat_tilde = c_heat_over_rho[None, :] * inv_s_scale[:, None]
+        c_cool_tilde = c_cool_over_rho[None, :] * inv_s_scale[:, None]
+        u_cool_max = q_cool_max * s_scale[:, None]
+        t_pred = t_free + (s_tilde @ u_var[..., None])[..., 0]
         for _ in range(iterations):
             z_t = prox_z_7segment_kkt(
                 t_pred + u_z,
@@ -759,25 +768,26 @@ def _solve_continuous_schedule(
                 rho_z,
                 cfg.huber_delta_k,
             )
-            r_q = q_aux - u_q + rho_ratio * (
-                s_blk_t @ (z_t - t_free - u_z)[..., None]
+            r_u = u_aux - u_q + rho_ratio * (
+                s_tilde_t @ (z_t - t_free - u_z)[..., None]
             )[..., 0]
-            q = (ops.M_0_inv @ r_q[..., None])[..., 0]
+            u_var = (ops.M_0_inv @ r_u[..., None])[..., 0]
 
-            q_tilde = q + u_q
-            q_soft = np.maximum(0.0, q_tilde - c_heat_over_rho[None, :]) - np.maximum(
-                0.0, -q_tilde - c_cool_over_rho[None, :]
+            u_tilde = u_var + u_q
+            u_soft = np.maximum(0.0, u_tilde - c_heat_tilde) - np.maximum(
+                0.0, -u_tilde - c_cool_tilde
             )
             q_heat_max_blk = np.minimum(
                 560.8058 * np.maximum(0.0, t_hw[:-1] - t_mix_min),
                 2414.4 * np.maximum(0.0, 308.15 - t_mix_min),
             )
+            u_heat_max = s_scale[:, None] * q_heat_max_blk[None, :]
 
             if z_fixed is None:
-                heat_req = np.maximum(q_soft, 0.0) / np.maximum(
-                    q_heat_max_blk[None, :], 1.0e-9
+                heat_req = np.maximum(u_soft, 0.0) / np.maximum(
+                    u_heat_max, 1.0e-9
                 )
-                cool_req = np.maximum(-q_soft, 0.0) / np.maximum(q_cool_max, 1.0e-9)
+                cool_req = np.maximum(-u_soft, 0.0) / np.maximum(u_cool_max, 1.0e-9)
                 zone_req = np.minimum(np.maximum(heat_req, cool_req), 1.0)
                 for ahu in range(idx.K):
                     z_slice = idx.ahu_zone_slices[ahu]
@@ -789,16 +799,16 @@ def _solve_continuous_schedule(
                     z[ahu] = np.where(ahu_coeff[ahu] >= 0.0, z_min, 1.0)
 
             z_zone = z[idx.zone_to_ahu]
-            q_aux = np.minimum(
-                np.maximum(q_soft, -z_zone * q_cool_max),
-                z_zone * q_heat_max_blk[None, :],
+            u_aux = np.minimum(
+                np.maximum(u_soft, -z_zone * u_cool_max),
+                z_zone * u_heat_max,
             )
 
-            t_pred = t_free + (ops.S_blk @ q[..., None])[..., 0]
+            t_pred = t_free + (s_tilde @ u_var[..., None])[..., 0]
             u_z += t_pred - z_t
-            u_q += q - q_aux
+            u_q += u_var - u_aux
 
-            q_pos = np.maximum(q_aux, 0.0)
+            q_pos = np.maximum(u_aux, 0.0) * inv_s_scale[:, None]
             q_coils_list = np.sum(q_pos, axis=0).tolist()
             q_max_list = np.max(q_pos, axis=0).tolist()
             tout_list = data["tout"].tolist()
@@ -840,7 +850,9 @@ def _solve_continuous_schedule(
                 thw_cur = lower_t if next_t < lower_t else (upper_t if next_t > upper_t else next_t)
                 t_hw[block + 1] = thw_cur
 
-    q_final = q_aux
+        q_final = u_aux * inv_s_scale[:, None]
+    else:
+        q_final = q_init
     t_pred = (
         t_free + (ops.S_blk @ q_final[..., None])[..., 0]
         if zones > 0
@@ -1115,20 +1127,18 @@ def solve_supervisory_24h_empc(
         lambda_t = np.sum(w_sub * deriv * sens, axis=1)
 
         dev_sub = np.maximum(0.0, np.maximum(low_sub - t_sub, t_sub - high_sub))
-        secant_curv = np.maximum(
-            curv,
-            np.abs(deriv) / np.maximum(dev_sub, max(float(cfg.huber_delta_k), 1.0e-6)),
-        )
-        margin_sub = np.minimum(t_sub - low_sub, high_sub - t_sub)
-        barrier_curv = np.where(
-            dev_sub <= 0.0,
-            0.2 / np.maximum(margin_sub, 0.25),
+        secant_curv = np.where(
+            dev_sub > 0.0,
+            np.maximum(
+                curv,
+                np.abs(deriv) / np.maximum(dev_sub, max(float(cfg.huber_delta_k), 1.0e-6)),
+            ),
             0.0,
         )
         d_z0 = 1.0 / s00[:, 0]
-        mu_reg = 0.25 * (1.05 * data["lambda_gas"][0] + data["lambda_elec"][0]) * d_z0
+        mu_reg = 0.05 * (1.05 * data["lambda_gas"][0] + data["lambda_elec"][0]) * d_z0
         mu_raw = cfg.costate_curv_scale * (
-            np.sum(w_sub * (secant_curv + barrier_curv) * sens * sens, axis=1) + mu_reg
+            np.sum(w_sub * secant_curv * sens * sens, axis=1) + mu_reg
         )
         mu_floor = np.maximum(1.0e-5, np.abs(lambda_t) / 0.35)
         mu_t = np.clip(np.maximum(mu_raw, mu_floor), 1.0e-5, 2.0)

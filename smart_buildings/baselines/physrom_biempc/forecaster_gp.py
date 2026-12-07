@@ -322,12 +322,12 @@ def step_forecaster_gp(
         comfort, np.maximum(1.0, np.sqrt(np.maximum(n_occ_hat, 1.0))), 0.0
     )
     p_occ_nz = np.where(
-        comfort, 1.0 - np.exp(-n_occ_hat / max(1, idx.V)), 0.0
+        comfort, 1.0 - np.exp(-np.maximum(n_occ_hat, 0.0)), 0.0
     )
 
     pad = np.minimum(
-        cfg.base_pad_k + cfg.kappa_pad * sigmas,
-        0.45 * (base_high - base_low),
+        cfg.base_pad_k + 0.04 * cfg.kappa_pad * sigmas,
+        0.12 * (base_high - base_low),
     )
     low = np.where(comfort, base_low + pad, idx.eco_temp_window[0])
     high = np.where(comfort, base_high - pad, idx.eco_temp_window[1])
