@@ -672,6 +672,7 @@ def _solve_continuous_schedule(
     boiler_constraint: tuple[int, str, float] | None = None,
     reachable_tube: tuple[np.ndarray, np.ndarray] | None = None,
     t_free_precomp: np.ndarray | None = None,
+    q_init_override: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
     del step_count
     starts, ends = _block_layout(cfg)
@@ -719,9 +720,14 @@ def _solve_continuous_schedule(
     if z.shape != (idx.K, blocks):
         z = np.zeros((idx.K, blocks), dtype=np.float64)
 
-    q_init = np.clip(warm_state.q_prev, -1.0e5, 1.0e5).copy()
-    if q_init.shape != (zones, blocks):
-        q_init = np.zeros((zones, blocks), dtype=np.float64)
+    if q_init_override is not None and q_init_override.shape == (zones, blocks):
+        q_init = np.clip(q_init_override, -1.0e5, 1.0e5).copy()
+    else:
+        q_init = np.clip(warm_state.q_prev, -1.0e5, 1.0e5).copy()
+        if q_init.shape != (zones, blocks):
+            q_init = np.zeros((zones, blocks), dtype=np.float64)
+    if z_fixed is not None and zones > 0:
+        q_init *= z[idx.zone_to_ahu]
 
     t_hw = np.full(blocks + 1, dec.t_water_k, dtype=np.float64)
     if warm_state.t_hw_prev.shape == t_hw.shape:
@@ -1024,7 +1030,7 @@ def solve_supervisory_24h_empc(
         reachable_tube=(reach_lower_full, reach_upper_full),
         t_free_precomp=t_free_precomp,
     )
-    z_disc = (z_relaxed >= 0.5).astype(np.float64)
+    z_disc = (z_relaxed >= 0.015).astype(np.float64)
     q, _, t_hw, t_pred, best_cost = _solve_continuous_schedule(
         step_count,
         est,
@@ -1040,6 +1046,7 @@ def solve_supervisory_24h_empc(
         cfg.alns_inner_iters,
         reachable_tube=(reach_lower_full, reach_upper_full),
         t_free_precomp=t_free_precomp,
+        q_init_override=q_rel,
     )
     del q_rel, t_hw_rel, t_pred_rel
 
@@ -1085,6 +1092,7 @@ def solve_supervisory_24h_empc(
                 boiler_constraint,
                 (reach_lower_full, reach_upper_full),
                 t_free_precomp,
+                q,
             )
         )
         candidate_count += 1

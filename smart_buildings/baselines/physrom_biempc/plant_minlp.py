@@ -1475,6 +1475,18 @@ def solve_exact_bilinear_plant_minlp(
         compute_heat_mask=True,
     )
     if idx.V > 0:
+        new_t_star = costate.t_star_next
+        new_mu_t = costate.mu_t
+        costate_updated = False
+        if precomp.w_0 > 0.0:
+            clamped_t_star = np.clip(new_t_star, precomp.low_0, precomp.high_0)
+            capped_mu_t = np.minimum(new_mu_t, 0.15)
+            if bool(np.any(clamped_t_star != new_t_star)) or bool(
+                np.any(capped_mu_t != new_mu_t)
+            ):
+                new_t_star = clamped_t_star
+                new_mu_t = capped_mu_t
+                costate_updated = True
         in_comf = (precomp.t_bar_next_off >= precomp.low_0) & (
             precomp.t_bar_next_off <= precomp.high_0
         )
@@ -1484,13 +1496,15 @@ def solve_exact_bilinear_plant_minlp(
         safe_band = in_comf if precomp.w_0 > 0.0 else in_reach
         coast_zone = safe_band & (np.abs(costate.lambda_t) < 1.0e-4)
         if bool(np.any(coast_zone)):
+            new_t_star = np.where(coast_zone, precomp.t_bar_next_off, new_t_star)
+            new_mu_t = np.where(coast_zone, 1.0e-5, new_mu_t)
+            costate_updated = True
+        if costate_updated:
             costate = CostateBundle(
-                t_star_next=np.where(
-                    coast_zone, precomp.t_bar_next_off, costate.t_star_next
-                ),
+                t_star_next=new_t_star,
                 t_hw_star_next=costate.t_hw_star_next,
                 lambda_t=costate.lambda_t,
-                mu_t=np.where(coast_zone, 1.0e-5, costate.mu_t),
+                mu_t=new_mu_t,
                 lambda_hw=costate.lambda_hw,
                 mu_hw=costate.mu_hw,
                 q_heat_fut_max_3h_w=costate.q_heat_fut_max_3h_w,
