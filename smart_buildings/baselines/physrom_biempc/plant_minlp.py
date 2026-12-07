@@ -1053,10 +1053,20 @@ def _solve_multi_dp_all_ahus_micro_de_2d(
 
     zone_air = _air_temperature(est.x_state, geom)
     mean_zone = np.empty(k_count, dtype=np.float64)
+    max_zone = np.empty(k_count, dtype=np.float64)
+    min_zone = np.empty(k_count, dtype=np.float64)
     t_ret_k = np.empty(k_count, dtype=np.float64)
     for a_i in range(k_count):
         z_a = idx.ahu_zone_slices[a_i]
-        mz = float(np.mean(zone_air[z_a])) if z_a.size else 293.15
+        if z_a.size:
+            z_temps = zone_air[z_a]
+            mz = float(np.mean(z_temps))
+            max_zone[a_i] = float(np.max(z_temps))
+            min_zone[a_i] = float(np.min(z_temps))
+        else:
+            mz = 293.15
+            max_zone[a_i] = 293.15
+            min_zone[a_i] = 293.15
         mean_zone[a_i] = mz
         local_ret = mz if z_a.size else float(t_ret_init)
         t_ret_k[a_i] = 0.5 * float(t_ret_init) + 0.5 * local_ret
@@ -1124,17 +1134,17 @@ def _solve_multi_dp_all_ahus_micro_de_2d(
         pop_size = max(2, int(cfg.micro_de_pop))
         t_mix_free = 0.70 * t_ret_k + 0.30 * t_out
         p_min_cool = np.clip(
-            200.0 + 120.0 * np.maximum(0.0, mean_zone - idx.comfort_temp_window[1]),
+            200.0 + 180.0 * np.maximum(0.0, max_zone - idx.comfort_temp_window[1]),
             200.0,
-            900.0,
+            1200.0,
         )
         p_worst = np.clip(
-            300.0 + 220.0 * np.maximum(0.0, idx.comfort_temp_window[0] - mean_zone),
-            200.0,
-            1800.0,
+            400.0 + 500.0 * np.maximum(0.0, max_zone - idx.comfort_temp_window[1] + 0.5),
+            400.0,
+            2000.0,
         )
         p_heat = np.clip(
-            600.0 + 100.0 * np.maximum(0.0, idx.comfort_temp_window[0] - mean_zone),
+            500.0 + 200.0 * np.maximum(0.0, idx.comfort_temp_window[0] - min_zone),
             200.0,
             2000.0,
         )
@@ -1464,6 +1474,40 @@ def solve_exact_bilinear_plant_minlp(
         idx,
         compute_heat_mask=True,
     )
+    if idx.V > 0:
+        in_comf = (precomp.t_bar_next_off >= precomp.low_0) & (
+            precomp.t_bar_next_off <= precomp.high_0
+        )
+        in_reach = (precomp.t_bar_next_off >= costate.l_reach_now) & (
+            precomp.t_bar_next_off <= costate.u_reach_now
+        )
+        safe_band = in_comf if precomp.w_0 > 0.0 else in_reach
+        coast_zone = safe_band & (np.abs(costate.lambda_t) < 1.0e-4)
+        if bool(np.any(coast_zone)):
+            costate = CostateBundle(
+                t_star_next=np.where(
+                    coast_zone, precomp.t_bar_next_off, costate.t_star_next
+                ),
+                t_hw_star_next=costate.t_hw_star_next,
+                lambda_t=costate.lambda_t,
+                mu_t=np.where(coast_zone, 1.0e-5, costate.mu_t),
+                lambda_hw=costate.lambda_hw,
+                mu_hw=costate.mu_hw,
+                q_heat_fut_max_3h_w=costate.q_heat_fut_max_3h_w,
+                l_reach_now=costate.l_reach_now,
+                u_reach_now=costate.u_reach_now,
+            )
+            precomp = _precompute_zone_schur_terms(
+                t_out,
+                dec.comfort_now,
+                est,
+                params,
+                geom,
+                fc,
+                costate,
+                idx,
+                compute_heat_mask=True,
+            )
 
     heating_possible = dec.t_water_k > SUPPLY_AIR_MIN_K + 0.5 and (
         not cfg.enable_heating_pruning

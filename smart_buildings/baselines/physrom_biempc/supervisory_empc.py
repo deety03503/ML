@@ -291,8 +291,10 @@ def compute_reachable_tube_5state(
 
     l_target = np.empty(horizon, dtype=np.float64)
     u_target = np.empty(horizon, dtype=np.float64)
+    steps_to_comf = np.empty(horizon, dtype=np.float64)
     next_l = 289.0
     next_u = 298.0
+    steps_rem = 144.0
     comfort_flags = fc.comfort_active[:horizon]
     band_low = fc.comfort_band_low[:horizon]
     band_high = fc.comfort_band_high[:horizon]
@@ -300,11 +302,16 @@ def compute_reachable_tube_5state(
         if comfort_flags[step]:
             next_l = float(band_low[step])
             next_u = float(band_high[step])
+            steps_rem = 0.0
+        else:
+            steps_rem += 1.0
         l_target[step] = next_l
         u_target[step] = next_u
+        steps_to_comf[step] = steps_rem
 
-    l_reach_unocc = np.maximum(278.0, l_target[None, :] - dt_heat)
-    u_reach_unocc = np.minimum(305.0, u_target[None, :] + dt_cool)
+    hours_scale = np.maximum(1.0, steps_to_comf / 12.0)[None, :]
+    l_reach_unocc = np.maximum(278.0, l_target[None, :] - dt_heat * hours_scale)
+    u_reach_unocc = np.minimum(305.0, u_target[None, :] + dt_cool * hours_scale)
     lower = np.where(comfort_flags[None, :], band_low[None, :], l_reach_unocc)
     upper = np.where(comfort_flags[None, :], band_high[None, :], u_reach_unocc)
     return dt_heat, dt_cool, lower, upper
