@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .estimator_id import _air_temperature
+from .plant_closed_form import solve_plant_closed_form_v3
 from .types import (
     AHU_COOLING_COP,
     AHU_FAN_EFF,
@@ -41,6 +42,7 @@ from .types import (
     IndexMaps,
     PhysROMConfig,
     PlantDecision,
+    PlantFSMState,
     PROMGeometry5State,
     ZoneLTI5StateParams,
 )
@@ -1457,7 +1459,21 @@ def solve_exact_bilinear_plant_minlp(
     prev_plant: PlantDecision | None,
     idx: IndexMaps,
     cfg: PhysROMConfig,
+    fsm_state: PlantFSMState | None = None,
 ) -> PlantDecision:
+    if cfg.use_closed_form_plant and costate.z_blk_fut is not None:
+        return solve_plant_closed_form_v3(
+            dec,
+            est,
+            params,
+            geom,
+            fc,
+            costate,
+            prev_plant,
+            idx,
+            cfg,
+            fsm_state=fsm_state,
+        )
     t_out = float(dec.t_out_mean_k)
     t_bar_now = _air_temperature(est.x_state, geom)
     t_ret = float(np.mean(t_bar_now)) if t_bar_now.size else 293.15
@@ -1476,6 +1492,7 @@ def solve_exact_bilinear_plant_minlp(
     )
     if idx.V > 0:
         new_t_star = costate.t_star_next
+        new_lambda_t = costate.lambda_t
         new_mu_t = costate.mu_t
         costate_updated = False
         if precomp.w_0 > 0.0:
@@ -1497,13 +1514,14 @@ def solve_exact_bilinear_plant_minlp(
         coast_zone = safe_band & (np.abs(costate.lambda_t) < 1.0e-4)
         if bool(np.any(coast_zone)):
             new_t_star = np.where(coast_zone, precomp.t_bar_next_off, new_t_star)
+            new_lambda_t = np.where(coast_zone, 0.0, new_lambda_t)
             new_mu_t = np.where(coast_zone, 1.0e-5, new_mu_t)
             costate_updated = True
         if costate_updated:
             costate = CostateBundle(
                 t_star_next=new_t_star,
                 t_hw_star_next=costate.t_hw_star_next,
-                lambda_t=costate.lambda_t,
+                lambda_t=new_lambda_t,
                 mu_t=new_mu_t,
                 lambda_hw=costate.lambda_hw,
                 mu_hw=costate.mu_hw,

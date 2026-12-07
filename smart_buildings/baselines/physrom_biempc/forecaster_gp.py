@@ -292,13 +292,31 @@ def step_forecaster_gp(
     future_weekday = (dec.weekday + future_day) % 7
     workday = future_weekday < 5
 
+    scheduled_holiday_today = (
+        bool(idx.metadata_holidays)
+        and dec.weekday < 5
+        and dec.num_occupants <= 0.0
+        and idx.obs_comfort_now_idx is not None
+        and idx.morning_start_hour <= dec.hour < idx.evening_start_hour
+        and not dec.comfort_now
+    )
+    scheduled_holiday_soon = (
+        bool(idx.metadata_holidays)
+        and dec.weekday < 5
+        and dec.num_occupants <= 0.0
+        and idx.obs_comfort_soon_idx is not None
+        and dec.hour == idx.morning_start_hour - 1
+        and not dec.comfort_soon
+    )
     comfort = (
         workday
         & (hour >= idx.morning_start_hour)
         & (hour < idx.evening_start_hour)
     )
-    if holiday_active:
+    if holiday_active or scheduled_holiday_today:
         comfort = comfort & (future_day != 0)
+    elif scheduled_holiday_soon:
+        comfort = comfort & ~((future_day == 0) & (offsets >= 12))
     if afternoon_locked:
         comfort = comfort & ~((future_day == 0) & (sec_day >= 13.0 * 3600.0))
 
@@ -324,13 +342,56 @@ def step_forecaster_gp(
     p_occ_nz = np.where(
         comfort, 1.0 - np.exp(-np.maximum(n_occ_hat, 0.0)), 0.0
     )
+    if dec.num_occupants > 0.0:
+        today_near = comfort & (future_day == 0) & (offsets <= 12)
+        p_occ_nz = np.where(today_near, 1.0, p_occ_nz)
+    elif (
+        dec.weekday < 5
+        and not occ_state.seen_occ_today
+        and dec.hour >= idx.morning_start_hour
+    ):
+        # Exact Bayesian arrival probability under uncertain unscheduled US holiday:
+        # P(N_{t+k} > 0 | N_t = 0) = (1 - p_holiday) * (1 - (35/36)^(N_pop * k)).
+        p_work_today = max(0.0, 1.0 - float(occ_state.p_holiday))
+        n_pop_est = max(
+            float(idx.V) * people_per_active_zone,
+            occ_state.max_occ_seen,
+            occ_state.midday_occ_ema,
+            1.0,
+        )
+        log_stay = math.log(35.0 / 36.0)
+        today_comf = comfort & (future_day == 0)
+        today_arr = today_comf & (hour <= 12)
+        p_arr_k = 1.0 - np.exp(log_stay * np.minimum(n_pop_est * offsets.astype(np.float64), 5000.0))
+        p_occ_nz = np.where(
+            today_arr,
+            p_work_today * p_arr_k,
+            np.where(today_comf, p_work_today * p_occ_nz, p_occ_nz),
+        )
 
-    pad = np.minimum(
-        cfg.base_pad_k + 0.04 * cfg.kappa_pad * sigmas,
-        0.12 * (base_high - base_low),
-    )
-    low = np.where(comfort, base_low + pad, idx.eco_temp_window[0])
-    high = np.where(comfort, base_high - pad, idx.eco_temp_window[1])
+    # Directional ambient-stress comfort padding: tighter deadband margin on mild
+    # shoulder days (maximize coasting), wider margin on the drift-exposed edge
+    # during extreme heatwaves or Arctic cold.
+    band_span = max(base_high - base_low, 0.0)
+    max_pad = 0.12 * band_span
+    stress_cold = np.clip((base_low - means) / 20.0, 0.0, 1.0)
+    stress_hot = np.clip((means - base_high) / 16.0, 0.0, 1.0)
+    sigma_pad = 0.04 * cfg.kappa_pad * sigmas
+    pad_low = np.minimum((0.40 + 1.15 * stress_cold) * cfg.base_pad_k + sigma_pad, max_pad)
+    pad_high = np.minimum((0.40 + 1.15 * stress_hot) * cfg.base_pad_k + sigma_pad, max_pad)
+    low = np.where(comfort, base_low + pad_low, idx.eco_temp_window[0])
+    high = np.where(comfort, base_high - pad_high, idx.eco_temp_window[1])
+
+    comf_idx = np.flatnonzero(comfort)
+    if comf_idx.size > 0:
+        first_c = int(comf_idx[0])
+        steps_to_next_comfort = first_c
+        next_comfort_low = float(low[first_c])
+        next_comfort_high = float(high[first_c])
+    else:
+        steps_to_next_comfort = horizon
+        next_comfort_low = float(base_low + min(cfg.base_pad_k, max_pad))
+        next_comfort_high = float(base_high - min(cfg.base_pad_k, max_pad))
 
     workday_int = workday.astype(np.int32)
     lambda_elec = idx.energy_lambda_elec_table[workday_int, hour]
@@ -356,4 +417,7 @@ def step_forecaster_gp(
         lambda_gas=lambda_gas,
         occ_holiday_active=holiday_active,
         afternoon_empty_locked=afternoon_locked,
+        steps_to_next_comfort=steps_to_next_comfort,
+        next_comfort_low=next_comfort_low,
+        next_comfort_high=next_comfort_high,
     )

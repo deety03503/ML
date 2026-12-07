@@ -21,10 +21,15 @@ if str(KAGGLE_DIR) not in sys.path:
 
 DEFAULT_SCENARIOS = (
     "building_train_1/fairbanks_1",
+    "building_train_2/fairbanks_2"
     "building_train_2/phoenix_6",
-    "building_train_2/denver_7",
+    "building_train_2/denver_8",
     "building_train_2/singapore_8",
     "building_train_1/atlanta_2",
+    "building_train_5/atlanta_6",
+    "building_train_4/denver_2",
+    "building_train_4/atlanta_5"   
+
 )
 
 
@@ -112,15 +117,15 @@ def profile_physrom_layers(scenario: str, n_steps: int) -> dict[str, float]:
             dt1 = (time.perf_counter() - t1_0) * 1000.0
 
             t3_0 = time.perf_counter()
-            pol.ops = refresh_lti_ops_24h(
-                pol.step_count, pol.params, pol.geom, pol.cfg, pol.ops
-            )
             regime = (dec.weekday, dec.comfort_now, dec.hws_run_obs)
             if (
                 pol.costate is None
                 or pol.step_count % pol.cfg.supervisory_stride == 0
                 or pol.warm_state.last_regime_key != regime
             ):
+                pol.ops = refresh_lti_ops_24h(
+                    pol.step_count, pol.params, pol.geom, pol.cfg, pol.ops
+                )
                 pol.costate = solve_supervisory_24h_empc(
                     pol.step_count,
                     pol.est,
@@ -146,6 +151,7 @@ def profile_physrom_layers(scenario: str, n_steps: int) -> dict[str, float]:
                 pol.prev_plant,
                 pol.idx,
                 pol.cfg,
+                fsm_state=pol.fsm_state,
             )
             action = encode_action_safe(plant, pol.idx)
             dt4 = (time.perf_counter() - t4_0) * 1000.0
@@ -300,16 +306,12 @@ def _run_policy(
 
 
 def verify_scenario(scenario: str, n_steps: int) -> list[dict[str, float | int | str]]:
-    from smart_buildings.baselines.pg_aempc import PGAEMPCPolicy
     from smart_buildings.baselines.pg_rl_mpc import PGRLMPCPolicy
-    from smart_buildings.baselines.pid_plus import PIDWaterResetPolicy
     from submission import SubmissionPolicy
 
     baselines: dict[str, type[Any]] = {
         "physrom_biempc": SubmissionPolicy,
         "pg_rl_mpc": PGRLMPCPolicy,
-        "pg_aempc": PGAEMPCPolicy,
-        "pid_water": PIDWaterResetPolicy,
     }
     scenario_dir = PROJECT_ROOT / "smart_buildings" / "training_scenarios" / scenario
     if not (scenario_dir / "config.gin").is_file():
@@ -345,7 +347,7 @@ def verify_scenario(scenario: str, n_steps: int) -> list[dict[str, float | int |
 def main() -> None:
     parser = argparse.ArgumentParser(description="Verify PhysROM-BiEMPC protocol and compare baselines.")
     parser.add_argument("--scenario", action="append", dest="scenarios", help="Scenario path relative to training_scenarios; repeatable.")
-    parser.add_argument("--steps", type=int, default=500)
+    parser.add_argument("--steps", type=int, default=8600)
     parser.add_argument("--profile-only", action="store_true", help="Run per-layer latency profiling for PhysROM-BiEMPC only.")
     args = parser.parse_args()
     requested_scenarios = args.scenarios or list(DEFAULT_SCENARIOS)

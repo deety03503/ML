@@ -49,6 +49,8 @@ from .types import (
 )
 
 _KALMAN_Q_MAT = np.diag(np.asarray(KALMAN_Q_DIAG, dtype=np.float64))
+_EYE5_BATCH = np.eye(5, dtype=np.float64)[None, :, :]
+_IDX5 = np.arange(5, dtype=np.intp)
 
 
 def _prior_z_theta() -> np.ndarray:
@@ -141,10 +143,14 @@ def _build_5state_system(
     )
     alpha = geom.alpha_diff_core
     one_minus_alpha = 1.0 - alpha
-    g_int_zero = params.g_int.copy()
-    if zone_count > 0:
-        np.fill_diagonal(g_int_zero, 0.0)
-    sum_g_int = np.sum(g_int_zero, axis=1)
+    if params.g_int_row_sum is not None:
+        g_int_zero = params.g_int
+        sum_g_int = params.g_int_row_sum
+    else:
+        g_int_zero = params.g_int.copy()
+        if zone_count > 0:
+            np.fill_diagonal(g_int_zero, 0.0)
+        sum_g_int = np.sum(g_int_zero, axis=1)
 
     g_core = air_conductance * alpha[None, :]
     g_perim = air_conductance * one_minus_alpha[None, :]
@@ -235,8 +241,7 @@ def _propagate_state_and_covariance(
         x_start[None, ...], q_hvac_air, q_exo, t_out, g_air, t_sup, params, geom
     )
     diag_c = np.zeros((zone_count, 5, 5), dtype=np.float64)
-    idx5 = np.arange(5)
-    diag_c[:, idx5, idx5] = capacities_dt
+    diag_c[:, _IDX5, _IDX5] = capacities_dt
     combined_rhs = np.concatenate((rhs[0, :, :, None], diag_c), axis=-1)
     try:
         solved = np.linalg.solve(matrix[0], combined_rhs)
@@ -256,7 +261,7 @@ def _propagate_state_and_covariance(
     diag_clipped = np.clip(diag_raw, 1.0e-6, 25.0)
     scale = np.sqrt(diag_clipped / np.maximum(diag_raw, 1.0e-12))
     p_next = p_next * (scale[:, :, None] * scale[:, None, :])
-    p_next[:, idx5, idx5] = diag_clipped
+    p_next[:, _IDX5, _IDX5] = diag_clipped
     p_next = 0.5 * (p_next + np.swapaxes(p_next, -1, -2))
     if not np.all(np.isfinite(p_next)):
         return x_next, p_post.copy()
@@ -315,8 +320,7 @@ def _measurement_update(
     gain = ph / np.maximum(s_var[:, None], 1.0e-12)
     x_post = x_prior + gain * innovation[:, None]
 
-    eye5 = np.eye(5, dtype=np.float64)[None, :, :]
-    i_minus_kh = eye5 - gain[:, :, None] * h[:, None, :]
+    i_minus_kh = _EYE5_BATCH - gain[:, :, None] * h[:, None, :]
     p_post = (
         i_minus_kh @ p_prior @ np.swapaxes(i_minus_kh, -1, -2)
         + KALMAN_MEAS_VAR_K2 * (gain[:, :, None] * gain[:, None, :])
@@ -837,11 +841,16 @@ def step_estimator_and_id(
     est.P_state = p_post
     _append_history(est.history24, pending, dec.zone_temps_k)
 
-    residual_w = innovation * (current_params.c_core + current_params.c_perim) / DT_SEC
+    stiffness = (
+        current_params.d_z0
+        if current_params.d_z0 is not None
+        else (current_params.c_core + current_params.c_perim) / DT_SEC
+    )
+    residual_w = innovation * stiffness
     if occupants_present and residual_w.size:
         occupancy_residual = residual_w - float(np.mean(residual_w))
         d_occ_cand = np.clip(
-            cfg.d_occ_decay * est.d_occ + 0.04 * occupancy_residual, -160.0, 160.0
+            cfg.d_occ_decay * est.d_occ + 0.035 * occupancy_residual, -160.0, 160.0
         )
         d_occ_cand -= float(np.mean(d_occ_cand))
         if np.all(np.isfinite(d_occ_cand)):
@@ -851,7 +860,7 @@ def step_estimator_and_id(
     structural_residual = residual_w - est.d_occ
     area = np.maximum(geom.area_m2, CV_AREA_M2)
     d_struct_cand = np.clip(
-        cfg.d_struct_decay * est.d_struct + 0.04 * structural_residual / area,
+        cfg.d_struct_decay * est.d_struct + 0.035 * structural_residual / area,
         -cfg.d_struct_max_wm2,
         cfg.d_struct_max_wm2,
     )
@@ -862,7 +871,13 @@ def step_estimator_and_id(
         est.high_innov_streak += 1
     else:
         est.high_innov_streak = 0
-    if step_count >= cfg.id_start_step and step_count % max(1, cfg.id_stride) == 0:
+    base_stride = max(1, int(cfg.id_stride))
+    eff_stride = (
+        max(base_stride, int(cfg.id_settled_stride))
+        if (step_count >= cfg.id_settled_step and est.innov_rms < cfg.id_settled_innov_k)
+        else base_stride
+    )
+    if step_count >= cfg.id_start_step and step_count % eff_stride == 0:
         prev_updates = est.id_updates
         _unscented_parameter_update(est, pending, dec.zone_temps_k, geom, cfg)
         if est.id_updates != prev_updates or params is None:

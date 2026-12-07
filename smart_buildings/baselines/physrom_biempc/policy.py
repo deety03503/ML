@@ -21,6 +21,8 @@ from .mapping import build_index_maps, decode_observation, native_to_norm
 from .supervisory_empc import refresh_lti_ops_24h, solve_supervisory_24h_empc
 from .plant_minlp import solve_exact_bilinear_plant_minlp
 from .types import (
+    AHU_MAX_FLOW_M3S,
+    AHU_MAX_RECIRC,
     AHU_MAX_SP_PA,
     AHU_MIN_SP_PA,
     SUPPLY_AIR_MAX_K,
@@ -35,6 +37,7 @@ from .types import (
     OccupancyBayesState,
     PhysROMConfig,
     PlantDecision,
+    PlantFSMState,
     PROMGeometry5State,
     SupervisoryWarmState,
     ZoneLTI5StateParams,
@@ -48,7 +51,7 @@ _CALIBRATION_BOUNDS = {
     "id_prior_scale": (0.40, 2.00),
     "id_forgetting": (0.985, 0.999),
     "costate_curv_scale": (0.25, 3.00),
-    "ahu_hyst_reward": (0.0, 1e-4),
+    "ahu_hyst_reward": (0.0, 5e-4),
     "reachable_tube_alpha": (0.50, 0.95),
 }
 
@@ -111,7 +114,7 @@ def encode_action_safe(plant: PlantDecision, idx: IndexMaps) -> dict[str, np.nda
         _put_normalized(
             continuous,
             int(idx.act_ahu_recirc_idx[ahu]),
-            plant.ahu_recirc[ahu] if is_on else 0.0,
+            plant.ahu_recirc[ahu] if is_on else AHU_MAX_RECIRC,
             idx.ahu_recirc_ranges[ahu],
         )
 
@@ -221,6 +224,13 @@ class PhysROMBiEMPCPolicy:
             z_disc_prev=np.zeros((self.idx.K, 18), dtype=np.float64),
             t_hw_prev=np.full(19, 320.0, dtype=np.float64),
         )
+        self.fsm_state = PlantFSMState(
+            ahu_is_on=np.zeros(self.idx.K, dtype=bool),
+            ahu_steps_in_state=np.full(self.idx.K, self.cfg.ahu_min_dwell, dtype=np.int32),
+            hws_is_on=False,
+            hws_steps_in_state=self.cfg.ahu_min_dwell,
+            ahu_max_flows=np.full(self.idx.K, AHU_MAX_FLOW_M3S, dtype=np.float64),
+        )
         self.step_count = 0
         self.prev_obs_clean: np.ndarray | None = None
         self.prev_plant: PlantDecision | None = None
@@ -269,19 +279,21 @@ class PhysROMBiEMPCPolicy:
                 self.params,
                 self.cfg,
             )
-        self.ops = refresh_lti_ops_24h(
-            self.step_count,
-            self.params,
-            self.geom,
-            self.cfg,
-            self.ops,
-        )
         regime = (dec.weekday, dec.comfort_now, dec.hws_run_obs)
+        precond_window = (not dec.comfort_now) and (0 < fc.steps_to_next_comfort <= 8)
         if (
             self.costate is None
+            or precond_window
             or self.step_count % self.cfg.supervisory_stride == 0
             or self.warm_state.last_regime_key != regime
         ):
+            self.ops = refresh_lti_ops_24h(
+                self.step_count,
+                self.params,
+                self.geom,
+                self.cfg,
+                self.ops,
+            )
             self.costate = solve_supervisory_24h_empc(
                 self.step_count,
                 self.est,
@@ -304,6 +316,7 @@ class PhysROMBiEMPCPolicy:
             self.prev_plant,
             self.idx,
             self.cfg,
+            fsm_state=self.fsm_state,
         )
         action = encode_action_safe(plant, self.idx)
         self.prev_plant = plant

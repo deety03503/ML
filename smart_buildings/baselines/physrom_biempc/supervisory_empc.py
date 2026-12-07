@@ -226,6 +226,7 @@ def compute_reachable_tube_5state(
     d_struct: np.ndarray | None = None,
     ops: LTIBlockOps24h | None = None,
     q_exo_24h: np.ndarray | None = None,
+    t_free_blocks: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     zones = geom.n_tot.size
     horizon = int(cfg.horizon_steps)
@@ -244,50 +245,35 @@ def compute_reachable_tube_5state(
     else:
         m5, g_u_5, g_exo_5, g_out_5, c_obs, _ = _isolated_lti_matrices_batch(params, geom)
 
-    c_core_dt = np.maximum(params.c_core / DT_SEC, 1.0e-12)
-    a_inv_col0 = m5[:, :, 0] / c_core_dt[:, None]
+    if t_free_blocks is not None and t_free_blocks.shape[0] == zones:
+        block_sizes = np.asarray(cfg.block_sizes, dtype=np.int32)
+        free = np.repeat(t_free_blocks, block_sizes, axis=1)[:, :horizon]
+    else:
+        c_core_dt = np.maximum(params.c_core / DT_SEC, 1.0e-12)
+        a_inv_col0 = m5[:, :, 0] / c_core_dt[:, None]
 
-    if q_exo_24h is None:
-        q_exo_24h = _build_q_exo_24h(geom, fc, d_occ, d_struct)
+        if q_exo_24h is None:
+            q_exo_24h = _build_q_exo_24h(geom, fc, d_occ, d_struct)
 
-    g_int_zero = params.g_int.copy()
-    np.fill_diagonal(g_int_zero, 0.0)
-    row_sum_g_int = np.sum(g_int_zero, axis=1)
+        g_int_zero = params.g_int.copy()
+        np.fill_diagonal(g_int_zero, 0.0)
+        row_sum_g_int = np.sum(g_int_zero, axis=1)
 
-    free = np.empty((zones, horizon), dtype=np.float64)
-    state = np.asarray(x_state, dtype=np.float64).copy()
-    has_inter = zones > 1 and bool(np.any(row_sum_g_int > 0.0))
-    forcing = (
-        g_out_5[:, None, :] * fc.t_out_eff[None, :horizon, None]
-        + g_exo_5[:, None, :] * q_exo_24h[:, :horizon, None]
-    )
+        free = np.empty((zones, horizon), dtype=np.float64)
+        state = np.asarray(x_state, dtype=np.float64).copy()
+        has_inter = zones > 1 and bool(np.any(row_sum_g_int > 0.0))
+        forcing = (
+            g_out_5[:, None, :] * fc.t_out_eff[None, :horizon, None]
+            + g_exo_5[:, None, :] * q_exo_24h[:, :horizon, None]
+        )
 
-    for step in range(horizon):
-        prev = state
-        state = (m5 @ prev[..., None])[..., 0] + forcing[:, step, :]
-        if has_inter:
-            q_inter = (g_int_zero @ prev[:, 0]) - row_sum_g_int * prev[:, 0]
-            state += a_inv_col0 * q_inter[:, None]
-        free[:, step] = geom.frac_core * state[:, 0] + geom.frac_perim * state[:, 1]
-
-    q_cool_max = 2414.4 * np.maximum(1.0, free - 285.0)
-    return_temp = np.mean(free, axis=0)
-    t_mix_min = np.minimum(0.70 * return_temp + 0.30 * fc.t_out_q10[:horizon], 305.0)
-    q_heat_max_1d = np.minimum(
-        560.8058 * np.maximum(0.0, dec.t_water_k - t_mix_min),
-        2414.4 * np.maximum(0.0, 308.15 - t_mix_min),
-    )
-    q_heat_max = np.broadcast_to(q_heat_max_1d[None, :], (zones, horizon))
-
-    g_step = np.zeros(zones, dtype=np.float64)
-    obs_pow = c_obs.copy()
-    for _ in range(12):
-        g_step += np.einsum("vi,vi->v", obs_pow, g_u_5)
-        obs_pow = np.einsum("vi,vij->vj", obs_pow, m5)
-    g_step = np.maximum(g_step, 0.0)
-
-    dt_cool = np.clip(cfg.reachable_tube_alpha * g_step[:, None] * q_cool_max, 0.5, 12.0)
-    dt_heat = np.clip(cfg.reachable_tube_alpha * g_step[:, None] * q_heat_max, 0.5, 12.0)
+        for step in range(horizon):
+            prev = state
+            state = (m5 @ prev[..., None])[..., 0] + forcing[:, step, :]
+            if has_inter:
+                q_inter = (g_int_zero @ prev[:, 0]) - row_sum_g_int * prev[:, 0]
+                state += a_inv_col0 * q_inter[:, None]
+            free[:, step] = geom.frac_core * state[:, 0] + geom.frac_perim * state[:, 1]
 
     l_target = np.empty(horizon, dtype=np.float64)
     u_target = np.empty(horizon, dtype=np.float64)
@@ -309,11 +295,38 @@ def compute_reachable_tube_5state(
         u_target[step] = next_u
         steps_to_comf[step] = steps_rem
 
-    hours_scale = np.maximum(1.0, steps_to_comf / 12.0)[None, :]
-    l_reach_unocc = np.maximum(278.0, l_target[None, :] - dt_heat * hours_scale)
-    u_reach_unocc = np.minimum(305.0, u_target[None, :] + dt_cool * hours_scale)
+    q_cool_max = 2414.4 * np.maximum(1.0, free - 285.0)
+    return_temp = np.mean(free, axis=0)
+    t_mix_min = np.minimum(0.70 * return_temp + 0.30 * fc.t_out_q10[:horizon], 305.0)
+    # Boiler ramps at +2.5 K/step toward 350 K while AHUs stay OFF before arrival.
+    t_w_avail = np.minimum(350.0, float(dec.t_water_k) + 2.5 * np.minimum(steps_to_comf, 16.0))
+    q_heat_max_1d = np.minimum(
+        560.8058 * np.maximum(0.0, t_w_avail - t_mix_min),
+        2414.4 * np.maximum(0.0, 308.15 - t_mix_min),
+    )
+    q_heat_max = np.broadcast_to(q_heat_max_1d[None, :], (zones, horizon))
+
+    g_step = np.zeros(zones, dtype=np.float64)
+    obs_pow = c_obs.copy()
+    for _ in range(12):
+        g_step += np.einsum("vi,vi->v", obs_pow, g_u_5)
+        obs_pow = np.einsum("vi,vij->vj", obs_pow, m5)
+    g_step = np.maximum(g_step, 0.0)
+
+    dt_cool = np.clip(cfg.reachable_tube_alpha * g_step[:, None] * q_cool_max, 0.5, 12.0)
+    dt_heat = np.clip(cfg.reachable_tube_alpha * g_step[:, None] * q_heat_max, 0.5, 12.0)
+
+    # Smooth funnel closing cleanly to [band_low, band_high] at occupancy start (no 1-hour jump).
+    hours_scale = np.maximum(0.0, (steps_to_comf - 1.0) / 12.0)[None, :]
+    l_reach_unocc = np.clip(l_target[None, :] - dt_heat * hours_scale, 278.0, 305.0)
+    u_reach_unocc = np.clip(u_target[None, :] + dt_cool * hours_scale, 278.0, 305.0)
     lower = np.where(comfort_flags[None, :], band_low[None, :], l_reach_unocc)
     upper = np.where(comfort_flags[None, :], band_high[None, :], u_reach_unocc)
+    bad = lower > upper
+    if bool(np.any(bad)):
+        mid = 0.5 * (lower + upper)
+        lower = np.where(bad, mid, lower)
+        upper = np.where(bad, mid, upper)
     return dt_heat, dt_cool, lower, upper
 
 
@@ -421,68 +434,43 @@ def prox_z_7segment_kkt(
     low = np.minimum(lower_raw, upper_raw)
     high = np.maximum(lower_raw, upper_raw)
 
-    b1 = low - 5.0
-    b2 = low - delta
-    b3 = low
-    b4 = high
-    b5 = high + delta
-    b6 = high + 5.0
+    # Exact symmetric 2D closed-form proximal operator (zero 13-candidate 3D tensor).
+    below = values < low
+    above = values > high
+    d_v = np.where(below, low - values, np.where(above, values - high, 0.0))
 
-    c_quad = 2.0 * alpha / 25.0
-    c_hub = alpha / (5.0 * delta)
-    c_lin = alpha / (5.0 * rho_val)
+    shift = alpha * (0.2 / rho_val)
+    d_hub = (rho_val * d_v) / (rho_val + alpha / (5.0 * delta))
+    d_lin = d_v - shift
+    d_in = np.where(
+        d_v <= 0.0,
+        0.0,
+        np.where(
+            d_v <= delta + shift,
+            d_hub,
+            np.where(d_v <= 5.0 + shift, d_lin, 5.0),
+        ),
+    )
 
-    z1 = np.minimum((rho_val * values + c_quad * b1) / (rho_val + c_quad), b1)
-    z2 = np.minimum(np.maximum(values + c_lin, b1), b2)
-    z3 = np.minimum(np.maximum((rho_val * values + c_hub * low) / (rho_val + c_hub), b2), b3)
-    z4 = np.minimum(np.maximum(values, b3), b4)
-    z5 = np.minimum(np.maximum((rho_val * values + c_hub * high) / (rho_val + c_hub), b4), b5)
-    z6 = np.minimum(np.maximum(values - c_lin, b5), b6)
-    z7 = np.maximum((rho_val * values + c_quad * b6) / (rho_val + c_quad), b6)
+    if bool(np.any(d_v > 5.0)):
+        d_out = 5.0 + (rho_val * np.maximum(d_v - 5.0, 0.0)) / (rho_val + 0.08 * alpha)
+        s_in = np.where(
+            d_in <= delta,
+            (d_in * d_in) / (10.0 * delta),
+            0.2 * d_in - 0.1 * delta,
+        )
+        diff_in = d_in - d_v
+        obj_in = (0.5 * rho_val) * (diff_in * diff_in) + alpha * s_in
+        ex_out = d_out - 5.0
+        diff_out = d_out - d_v
+        obj_out = (0.5 * rho_val) * (diff_out * diff_out) + alpha * (
+            1.0 + 0.04 * (ex_out * ex_out)
+        )
+        d_star = np.where((d_v > 5.0) & (obj_out < obj_in), d_out, d_in)
+    else:
+        d_star = d_in
 
-    candidates = np.empty(values.shape + (13,), dtype=np.float64)
-    candidates[..., 0] = b1
-    candidates[..., 1] = b2
-    candidates[..., 2] = b3
-    candidates[..., 3] = b4
-    candidates[..., 4] = b5
-    candidates[..., 5] = b6
-    candidates[..., 6] = z1
-    candidates[..., 7] = z2
-    candidates[..., 8] = z3
-    candidates[..., 9] = z4
-    candidates[..., 10] = z5
-    candidates[..., 11] = z6
-    candidates[..., 12] = z7
-
-    inv_10d = 1.0 / (10.0 * delta)
-    kink_5 = 1.0 - 0.1 * delta
-    kink_d = 0.1 * delta
-
-    s_hh = np.empty_like(candidates)
-    s_hh[..., 0] = kink_5
-    s_hh[..., 1] = kink_d
-    s_hh[..., 2] = 0.0
-    s_hh[..., 3] = 0.0
-    s_hh[..., 4] = kink_d
-    s_hh[..., 5] = kink_5
-    d1 = b1 - z1
-    s_hh[..., 6] = 1.0 + 0.04 * (d1 * d1)
-    s_hh[..., 7] = 0.2 * (low - z2) - kink_d
-    d3 = low - z3
-    s_hh[..., 8] = (d3 * d3) * inv_10d
-    s_hh[..., 9] = 0.0
-    d5 = z5 - high
-    s_hh[..., 10] = (d5 * d5) * inv_10d
-    s_hh[..., 11] = 0.2 * (z6 - high) - kink_d
-    d7 = z7 - b6
-    s_hh[..., 12] = 1.0 + 0.04 * (d7 * d7)
-
-    diff = candidates - values[..., None]
-    objective = (0.5 * rho_val) * (diff * diff) + alpha[..., None] * s_hh
-    best_idx = np.argmin(objective, axis=-1)
-    flat_cands = candidates.reshape(-1, 13)
-    return flat_cands[np.arange(values.size), best_idx.ravel()].reshape(values.shape)
+    return np.where(below, low - d_star, np.where(above, high + d_star, values))
 
 
 def _block_forecast(fc: Forecast24hBundle, ends: np.ndarray) -> dict[str, np.ndarray]:
@@ -643,11 +631,14 @@ def _compute_t_free_blocks(
     term_exo = np.einsum("vbh,vh->vb", ops.K_exo, q_exo_24h[:, :horizon])
 
     if zones > 1:
-        g_int_zero = params.g_int.copy()
-        np.fill_diagonal(g_int_zero, 0.0)
-        q_inter_0 = (g_int_zero @ est.x_state[:, 0]) - (
-            np.sum(g_int_zero, axis=1) * est.x_state[:, 0]
-        )
+        if params.g_int_row_sum is not None:
+            g_int_zero = params.g_int
+            row_sum_g = params.g_int_row_sum
+        else:
+            g_int_zero = params.g_int.copy()
+            np.fill_diagonal(g_int_zero, 0.0)
+            row_sum_g = np.sum(g_int_zero, axis=1)
+        q_inter_0 = (g_int_zero @ est.x_state[:, 0]) - row_sum_g * est.x_state[:, 0]
         decay_h = np.exp(-np.arange(horizon, dtype=np.float64) / 6.0)
         term_inter = (ops.K_q @ decay_h) * q_inter_0[:, None]
     else:
@@ -772,21 +763,35 @@ def _solve_continuous_schedule(
         c_cool_tilde = c_cool_over_rho[None, :] * inv_s_scale[:, None]
         u_cool_max = q_cool_max * s_scale[:, None]
         t_pred = t_free + (s_tilde @ u_var[..., None])[..., 0]
+        alpha_rel = float(np.clip(cfg.admm_alpha, 1.0, 1.8))
+        one_m_alpha = 1.0 - alpha_rel
+        z_t = prox_z_7segment_kkt(
+            t_pred,
+            weight,
+            comfort_low,
+            comfort_high,
+            rho_z,
+            cfg.huber_delta_k,
+        )
         for _ in range(iterations):
+            r_u = u_aux - u_q + rho_ratio * (
+                s_tilde_t @ (z_t - t_free - u_z)[..., None]
+            )[..., 0]
+            u_var = (ops.M_0_inv @ r_u[..., None])[..., 0]
+            t_pred = t_free + (s_tilde @ u_var[..., None])[..., 0]
+
+            t_hat = alpha_rel * t_pred + one_m_alpha * z_t
             z_t = prox_z_7segment_kkt(
-                t_pred + u_z,
+                t_hat + u_z,
                 weight,
                 comfort_low,
                 comfort_high,
                 rho_z,
                 cfg.huber_delta_k,
             )
-            r_u = u_aux - u_q + rho_ratio * (
-                s_tilde_t @ (z_t - t_free - u_z)[..., None]
-            )[..., 0]
-            u_var = (ops.M_0_inv @ r_u[..., None])[..., 0]
 
-            u_tilde = u_var + u_q
+            u_hat = alpha_rel * u_var + one_m_alpha * u_aux
+            u_tilde = u_hat + u_q
             u_soft = np.maximum(0.0, u_tilde - c_heat_tilde) - np.maximum(
                 0.0, -u_tilde - c_cool_tilde
             )
@@ -817,9 +822,8 @@ def _solve_continuous_schedule(
                 z_zone * u_heat_max,
             )
 
-            t_pred = t_free + (s_tilde @ u_var[..., None])[..., 0]
-            u_z += t_pred - z_t
-            u_q += u_var - u_aux
+            u_z += t_hat - z_t
+            u_q += u_hat - u_aux
 
             q_pos = np.maximum(u_aux, 0.0) * inv_s_scale[:, None]
             q_coils_list = np.sum(q_pos, axis=0).tolist()
@@ -1009,10 +1013,20 @@ def solve_supervisory_24h_empc(
     starts, ends = _block_layout(cfg)
     sizes = (ends - starts).astype(np.float64)
     q_exo_24h = _build_q_exo_24h(geom, fc, est.d_occ, est.d_struct)
-    _, _, reach_lower_full, reach_upper_full = compute_reachable_tube_5state(
-        est.x_state, params, geom, dec, fc, cfg, est.d_occ, est.d_struct, ops, q_exo_24h
-    )
     t_free_precomp = _compute_t_free_blocks(est, params, geom, fc, ops, q_exo_24h)
+    _, _, reach_lower_full, reach_upper_full = compute_reachable_tube_5state(
+        est.x_state,
+        params,
+        geom,
+        dec,
+        fc,
+        cfg,
+        est.d_occ,
+        est.d_struct,
+        ops,
+        q_exo_24h,
+        t_free_blocks=t_free_precomp,
+    )
 
     q_rel, z_relaxed, t_hw_rel, t_pred_rel, _ = _solve_continuous_schedule(
         step_count,
@@ -1050,60 +1064,61 @@ def solve_supervisory_24h_empc(
     )
     del q_rel, t_hw_rel, t_pred_rel
 
-    start_time = time.perf_counter()
-    tabu = list(warm_state.tabu_hashes[-cfg.alns_tabu_len :])
-    candidate_entries: list[tuple[np.ndarray, tuple[int, str, float] | None]] = []
-    if warm_state.last_solve_step >= 0 and warm_state.z_disc_prev.shape == z_disc.shape:
-        shifted = np.roll(warm_state.z_disc_prev, -1, axis=1)
-        shifted[:, -1] = shifted[:, -2]
-        if shifted.astype(np.uint8).tobytes() != z_disc.astype(np.uint8).tobytes():
-            candidate_entries.append((shifted, None))
-    candidate_entries.extend(
-        (candidate, None)
-        for candidate in _schedule_candidates(z_disc, idx, starts, ends, tabu)
-    )
-    candidate_entries.extend(
-        (z_disc.copy(), constraint)
-        for constraint in _boiler_precharge_candidates(
-            q, t_hw, fc, idx, geom, est, starts, ends
+    if cfg.alns_max_candidates > 0 and cfg.alns_time_budget_ms > 0.0:
+        start_time = time.perf_counter()
+        tabu = list(warm_state.tabu_hashes[-cfg.alns_tabu_len :])
+        candidate_entries: list[tuple[np.ndarray, tuple[int, str, float] | None]] = []
+        if warm_state.last_solve_step >= 0 and warm_state.z_disc_prev.shape == z_disc.shape:
+            shifted = np.roll(warm_state.z_disc_prev, -1, axis=1)
+            shifted[:, -1] = shifted[:, -2]
+            if shifted.astype(np.uint8).tobytes() != z_disc.astype(np.uint8).tobytes():
+                candidate_entries.append((shifted, None))
+        candidate_entries.extend(
+            (candidate, None)
+            for candidate in _schedule_candidates(z_disc, idx, starts, ends, tabu)
         )
-    )
+        candidate_entries.extend(
+            (z_disc.copy(), constraint)
+            for constraint in _boiler_precharge_candidates(
+                q, t_hw, fc, idx, geom, est, starts, ends
+            )
+        )
 
-    candidate_count = 0
-    for candidate, boiler_constraint in candidate_entries:
-        if candidate_count >= cfg.alns_max_candidates:
-            break
-        if (time.perf_counter() - start_time) * 1000.0 >= cfg.alns_time_budget_ms:
-            break
-        candidate_q, _, candidate_hw, candidate_t, candidate_cost = (
-            _solve_continuous_schedule(
-                step_count,
-                est,
-                params,
-                geom,
-                dec,
-                fc,
-                ops,
-                idx,
-                candidate,
-                warm_state,
-                cfg,
-                cfg.alns_inner_iters,
-                boiler_constraint,
-                (reach_lower_full, reach_upper_full),
-                t_free_precomp,
-                q,
+        candidate_count = 0
+        for candidate, boiler_constraint in candidate_entries:
+            if candidate_count >= cfg.alns_max_candidates:
+                break
+            if (time.perf_counter() - start_time) * 1000.0 >= cfg.alns_time_budget_ms:
+                break
+            candidate_q, _, candidate_hw, candidate_t, candidate_cost = (
+                _solve_continuous_schedule(
+                    step_count,
+                    est,
+                    params,
+                    geom,
+                    dec,
+                    fc,
+                    ops,
+                    idx,
+                    candidate,
+                    warm_state,
+                    cfg,
+                    cfg.alns_inner_iters,
+                    boiler_constraint,
+                    (reach_lower_full, reach_upper_full),
+                    t_free_precomp,
+                    q,
+                )
             )
-        )
-        candidate_count += 1
-        if candidate_cost < best_cost:
-            z_disc, q, t_hw, t_pred, best_cost = (
-                candidate,
-                candidate_q,
-                candidate_hw,
-                candidate_t,
-                candidate_cost,
-            )
+            candidate_count += 1
+            if candidate_cost < best_cost:
+                z_disc, q, t_hw, t_pred, best_cost = (
+                    candidate,
+                    candidate_q,
+                    candidate_hw,
+                    candidate_t,
+                    candidate_cost,
+                )
 
     warm_state.tabu_hashes.append(z_disc.astype(np.uint8).tobytes())
     warm_state.tabu_hashes = warm_state.tabu_hashes[-cfg.alns_tabu_len :]
@@ -1137,9 +1152,77 @@ def solve_supervisory_24h_empc(
             cfg.huber_delta_k,
         )
         s00 = np.maximum(ops.S_blk[:, 0:1, 0], 1.0e-9)
-        sens = np.maximum(ops.S_blk[:, 1:, 0] / s00, 1.0e-6)
+        inv_s00 = 1.0 / s00
+        sens = np.maximum(ops.S_blk[:, 1:, 0] * inv_s00, 1.0e-6)
         w_sub = weight_1d[None, 1:]
-        lambda_t = np.sum(w_sub * deriv * sens, axis=1)
+
+        # Second-law consistent envelope-theorem costate: a 1-step thermal
+        # impulse delta_T_0 decays to sens_b * delta_T_0 entering block b and
+        # can be cancelled in a SINGLE step at marginal energy cost
+        # c_energy_b / S_{0,0} whenever block b is controllable and unsaturated.
+        # Saturated or uncontrolled blocks carry full comfort sensitivity.
+        n_sub = t_sub.shape[1]
+        t_bar_now = _air_temperature(est.x_state, geom)
+        mean_now = float(np.mean(t_bar_now)) if t_bar_now.size else 293.15
+        t_ret_est = np.where(
+            data["comfort"],
+            idx.comfort_temp_window[0],
+            np.clip(mean_now, idx.eco_temp_window[0], idx.comfort_temp_window[0]),
+        )
+        t_mix_min = np.minimum(
+            0.70 * t_ret_est + 0.30 * fc.t_out_q10[last_steps], 305.0
+        )
+        q_heat_cap_sub = np.minimum(
+            560.8058 * np.maximum(0.0, t_hw[1:-1] - t_mix_min[1:]),
+            2414.4 * np.maximum(0.0, 308.15 - t_mix_min[1:]),
+        )[None, :]
+        q_cool_cap_sub = 2414.4 * np.maximum(1.0, t_free_precomp[:, 1:] - 285.0)
+        z_zone_sub = z_disc[idx.zone_to_ahu, 1:] > 0.5
+        q_sub = q[:, 1:]
+
+        cool_mult_env = 0.025 + np.where(data["tout"][1:] > 294.5, 1.0 / 3.5, 0.0)
+        c_heat_1step = data["lambda_gas"][1:][None, :] * inv_s00
+        c_cool_1step = (data["lambda_elec"][1:] * cool_mult_env)[None, :] * inv_s00
+
+        heat_unsat = z_zone_sub & (q_heat_cap_sub > 100.0) & (q_sub < 0.90 * q_heat_cap_sub)
+        cool_unsat = z_zone_sub & (q_cool_cap_sub > 100.0) & (-q_sub < 0.90 * q_cool_cap_sub)
+
+        g_comf = w_sub * deriv
+        g_eff = np.where(
+            (g_comf < 0.0) & heat_unsat,
+            np.maximum(g_comf, -c_heat_1step),
+            np.where(
+                (g_comf > 0.0) & cool_unsat,
+                np.minimum(g_comf, c_cool_1step),
+                g_comf,
+            ),
+        )
+        absorbed = ((g_comf < 0.0) & heat_unsat) | ((g_comf > 0.0) & cool_unsat)
+        tau = np.ones_like(g_eff)
+        if n_sub > 1:
+            cum_absorbed = np.cumsum(absorbed.astype(np.int32), axis=1)
+            tau[:, 1:] = np.where(cum_absorbed[:, :-1] > 0, 0.0, 1.0)
+        lambda_t = np.sum(tau * g_eff * sens, axis=1)
+
+        # Energy-only shadow price for TOU arbitrage (including converged active blocks).
+        q_act_heat = (q_sub > 50.0) & heat_unsat
+        q_act_cool = (q_sub < -50.0) & cool_unsat
+        g_energy_blk = np.where(
+            (g_comf < 0.0) & heat_unsat,
+            np.maximum(g_comf, -c_heat_1step),
+            np.where(
+                (g_comf > 0.0) & cool_unsat,
+                np.minimum(g_comf, c_cool_1step),
+                np.where(q_act_heat, -c_heat_1step, np.where(q_act_cool, c_cool_1step, 0.0)),
+            ),
+        )
+        abs_energy = absorbed | q_act_heat | q_act_cool
+        tau_e = np.ones_like(g_eff)
+        if n_sub > 1:
+            cum_e = np.cumsum(abs_energy.astype(np.int32), axis=1)
+            tau_e[:, 1:] = np.where(cum_e[:, :-1] > 0, 0.0, 1.0)
+        lambda_energy = np.sum(np.where(abs_energy, tau_e * g_energy_blk * sens, 0.0), axis=1)
+        tau_sat_fut = np.where(absorbed, 0.0, tau)
 
         dev_sub = np.maximum(0.0, np.maximum(low_sub - t_sub, t_sub - high_sub))
         secant_curv = np.where(
@@ -1150,23 +1233,63 @@ def solve_supervisory_24h_empc(
             ),
             0.0,
         )
-        d_z0 = 1.0 / s00[:, 0]
+        eff_ratio = np.where(
+            np.abs(g_comf) > 1.0e-12,
+            np.minimum(1.0, np.abs(g_eff) / np.maximum(np.abs(g_comf), 1.0e-12)),
+            0.0,
+        )
+        d_z0 = inv_s00[:, 0]
         mu_reg = 0.05 * (1.05 * data["lambda_gas"][0] + data["lambda_elec"][0]) * d_z0
         mu_raw = cfg.costate_curv_scale * (
-            np.sum(w_sub * secant_curv * sens * sens, axis=1) + mu_reg
+            np.sum(tau * eff_ratio * w_sub * secant_curv * sens * sens, axis=1) + mu_reg
         )
         mu_floor = np.maximum(1.0e-5, np.abs(lambda_t) / 0.35)
         mu_t = np.clip(np.maximum(mu_raw, mu_floor), 1.0e-5, 2.0)
-    else:
-        lambda_t = np.zeros(0, dtype=np.float64)
-        mu_t = np.zeros(0, dtype=np.float64)
 
-    starts_3h = np.flatnonzero(ends <= 36)
-    q_max_3h = (
-        float(np.max(np.sum(np.maximum(q[:, starts_3h], 0.0), axis=0)))
-        if (starts_3h.size and q.size)
-        else 0.0
-    )
+        z_t_proj = prox_z_7segment_kkt(
+            t_pred,
+            weight_1d[None, :],
+            comfort_low,
+            comfort_high,
+            max(float(cfg.admm_rho_z), 1.0e-8),
+            cfg.huber_delta_k,
+        )
+        t_aim_next = np.clip(t_pred[:, 0], reach_lower_full[:, 0], reach_upper_full[:, 0])
+        q_target_0 = q[:, 0].copy()
+        z_blk_fut = z_t_proj[:, 1:].copy()
+        r_shift = sens
+        w_blk_fut = weight_1d[1:].copy()
+        l_blk_fut = low_sub.copy()
+        u_blk_fut = high_sub.copy()
+    else:
+        empty_1d = np.zeros(0, dtype=np.float64)
+        empty_2d = np.zeros((0, max(0, starts.size - 1)), dtype=np.float64)
+        lambda_t = empty_1d
+        mu_t = empty_1d.copy()
+        lambda_energy = empty_1d.copy()
+        t_aim_next = empty_1d.copy()
+        q_target_0 = empty_1d.copy()
+        z_blk_fut = empty_2d
+        r_shift = empty_2d.copy()
+        w_blk_fut = weight_1d[1:].copy()
+        l_blk_fut = empty_2d.copy()
+        u_blk_fut = empty_2d.copy()
+        tau_sat_fut = empty_2d.copy()
+
+    h_w = max(1, int(cfg.hydronic_horizon_steps))
+    q_heat_fut_total_w = np.zeros(h_w, dtype=np.float64)
+    q_heat_fut_peak_w = np.zeros(h_w, dtype=np.float64)
+    if q.size > 0:
+        q_pos_all = np.maximum(q, 0.0)
+        q_tot_blk = np.sum(q_pos_all, axis=0)
+        q_pk_blk = np.max(q_pos_all, axis=0)
+        for blk_i, (s_i, e_i) in enumerate(zip(starts, ends)):
+            if int(s_i) >= h_w:
+                break
+            e_clip = min(int(e_i), h_w)
+            q_heat_fut_total_w[int(s_i) : e_clip] = float(q_tot_blk[blk_i])
+            q_heat_fut_peak_w[int(s_i) : e_clip] = float(q_pk_blk[blk_i])
+    q_max_3h = float(np.max(q_heat_fut_total_w)) if q_heat_fut_total_w.size else 0.0
 
     initial_hw = float(t_hw[1])
     delta = 0.5
@@ -1195,6 +1318,17 @@ def solve_supervisory_24h_empc(
         q_heat_fut_max_3h_w=q_max_3h,
         l_reach_now=reach_lower_full[:, 0].copy(),
         u_reach_now=reach_upper_full[:, 0].copy(),
+        t_aim_next=t_aim_next,
+        q_target_0=q_target_0,
+        z_blk_fut=z_blk_fut,
+        r_shift=r_shift,
+        w_blk_fut=w_blk_fut,
+        l_blk_fut=l_blk_fut,
+        u_blk_fut=u_blk_fut,
+        tau_sat_fut=tau_sat_fut,
+        lambda_energy=lambda_energy,
+        q_heat_fut_total_w=q_heat_fut_total_w,
+        q_heat_fut_peak_w=q_heat_fut_peak_w,
     )
     warm_state.last_costate = costate
     return costate

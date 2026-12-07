@@ -73,6 +73,7 @@ PUMP_EFF = 0.98
 HWS_MIN_DP_BAR = 0.05
 HWS_MAX_DP_BAR = 20.0
 CAP_WATER_PER_SQRT_BAR = 125.4
+CAP_WATER_VAV_MAX = CAP_WATER_PER_SQRT_BAR * math.sqrt(HWS_MAX_DP_BAR)
 PUMP_W_PER_VALVE_BAR32 = 1.0e5 * 0.108 / (3600.0 * PUMP_EFF)
 WATER_TEMP_MIN_K = 310.0
 WATER_TEMP_MAX_K = 350.0
@@ -120,11 +121,11 @@ CARBON_ELEC_KG_PER_J = np.asarray(CARBON_KG_PER_MWH_BY_HOUR) / 1.0e6 / 3600.0
 class PhysROMConfig:
     kappa_wx: float = 0.22
     kappa_pad: float = 0.45
-    base_pad_k: float = 0.12
+    base_pad_k: float = 0.14
     id_prior_scale: float = 1.0
     id_forgetting: float = 0.994
     costate_curv_scale: float = 1.0
-    ahu_hyst_reward: float = 1.5e-5
+    ahu_hyst_reward: float = 1.2e-4
     reachable_tube_alpha: float = 0.72
     enable_coarse_pde_calib: bool = True
     coarse_target_max_cvs: int = 24000
@@ -132,9 +133,12 @@ class PhysROMConfig:
     turn0_calib_budget_sec: float = 4.0
     d_struct_decay: float = 0.92
     d_occ_decay: float = 0.92
-    d_struct_max_wm2: float = 8.0
+    d_struct_max_wm2: float = 10.0
     id_start_step: int = 3
-    id_stride: int = 2
+    id_stride: int = 4
+    id_settled_step: int = 96
+    id_settled_stride: int = 12
+    id_settled_innov_k: float = 0.25
     sobol_rescue_innov_k: float = 0.80
     sobol_rescue_streak: int = 6
     sobol_rescue_cooldown: int = 72
@@ -151,15 +155,16 @@ class PhysROMConfig:
     theta_hol: float = 0.985
     horizon_steps: int = 288
     block_sizes: tuple[int, ...] = (1, 1, 2, 3, 5, 12, 12, 12, 12, 12, 24, 24, 24, 24, 24, 24, 36, 36)
-    supervisory_stride: int = 6
-    admm_iters_cold: int = 20
-    admm_iters_warm: int = 8
+    supervisory_stride: int = 4
+    admm_iters_cold: int = 16
+    admm_iters_warm: int = 10
+    admm_alpha: float = 1.5
     admm_rho_q: float = 0.40
     admm_rho_z: float = 0.50
     lti_refresh_interval: int = 12
     huber_delta_k: float = 0.04
-    alns_max_candidates: int = 3
-    alns_inner_iters: int = 4
+    alns_max_candidates: int = 0
+    alns_inner_iters: int = 3
     alns_tabu_len: int = 3
     alns_time_budget_ms: float = 10.0
     dp_brent_evals: int = 4
@@ -172,7 +177,15 @@ class PhysROMConfig:
     recirc_fp_iters: int = 0
     bitflip_border_margin: float = 5e-4
     bitflip_max_candidates: int = 3
-    hws_future_guard_w: float = 500.0
+    hws_future_guard_w: float = 400.0
+    hws_q_on_w: float = 200.0
+    hws_q_off_w: float = 40.0
+    u_valve_target: float = 0.98
+    ahu_min_dwell: int = 2
+    gamma_cbf: float = 0.25
+    hydronic_horizon_steps: int = 36
+    hydronic_block_sizes: tuple[int, ...] = (1, 2, 3, 6, 12, 12)
+    use_closed_form_plant: bool = True
     enable_heating_pruning: bool = True
 
 
@@ -348,6 +361,9 @@ class ZoneLTI5StateParams:
     a2_base: np.ndarray
     c_prev_x: np.ndarray
     c_out: np.ndarray
+    d_z0: np.ndarray | None = None
+    inv_a2_h: np.ndarray | None = None
+    g_int_row_sum: np.ndarray | None = None
 
 
 @dataclass
@@ -436,6 +452,9 @@ class Forecast24hBundle:
     lambda_gas: np.ndarray
     occ_holiday_active: bool
     afternoon_empty_locked: bool
+    steps_to_next_comfort: int = 0
+    next_comfort_low: float = 294.0
+    next_comfort_high: float = 297.0
 
 
 @dataclass
@@ -476,6 +495,26 @@ class CostateBundle:
     q_heat_fut_max_3h_w: float
     l_reach_now: np.ndarray
     u_reach_now: np.ndarray
+    t_aim_next: np.ndarray | None = None
+    q_target_0: np.ndarray | None = None
+    z_blk_fut: np.ndarray | None = None
+    r_shift: np.ndarray | None = None
+    w_blk_fut: np.ndarray | None = None
+    l_blk_fut: np.ndarray | None = None
+    u_blk_fut: np.ndarray | None = None
+    tau_sat_fut: np.ndarray | None = None
+    lambda_energy: np.ndarray | None = None
+    q_heat_fut_total_w: np.ndarray | None = None
+    q_heat_fut_peak_w: np.ndarray | None = None
+
+
+@dataclass
+class PlantFSMState:
+    ahu_is_on: np.ndarray
+    ahu_steps_in_state: np.ndarray
+    hws_is_on: bool = False
+    hws_steps_in_state: int = 2
+    ahu_max_flows: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
 
 
 @dataclass(frozen=True)

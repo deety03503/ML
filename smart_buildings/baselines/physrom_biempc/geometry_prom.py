@@ -208,8 +208,8 @@ def _interzone_faces(
         for value, matrix in ((1, wall_area), (0, door_area)):
             selected = values == value
             if np.any(selected):
-                np.add.at(matrix, (zone_a[selected], zone_b[selected]), CV_SIDE_M)
-                np.add.at(matrix, (zone_b[selected], zone_a[selected]), CV_SIDE_M)
+                np.add.at(matrix, (zone_a[selected], zone_b[selected]), _FACE_AREA_M2)
+                np.add.at(matrix, (zone_b[selected], zone_a[selected]), _FACE_AREA_M2)
     np.fill_diagonal(wall_area, 0.0)
     np.fill_diagonal(door_area, 0.0)
     return wall_area, door_area
@@ -718,6 +718,7 @@ def build_5state_params(
     g_int = 0.5 * (g_int + g_int.T)
     np.fill_diagonal(g_int, 0.0)
 
+    g_int_row_sum = np.sum(g_int, axis=1)
     a_m = c_mass / DT_SEC + g_m_core + g_m_perim
     a_w2 = c_w2 / DT_SEC + g_w1_w2 + g_w2_amb
     a_w1_eff = c_w1 / DT_SEC + g_p_w1 + g_w1_w2 * (
@@ -727,7 +728,7 @@ def build_5state_params(
     a2_base[:, 0, 0] = (
         c_core / DT_SEC
         + g_cp
-        + np.sum(g_int, axis=1)
+        + g_int_row_sum
         + g_m_core * (1.0 - g_m_core / np.maximum(a_m, 1e-12))
     )
     a2_base[:, 1, 1] = (
@@ -756,6 +757,22 @@ def build_5state_params(
         * (g_w1_w2 / np.maximum(a_w2, 1e-12))
         * g_w2_amb
     )
+    det_a2 = np.maximum(
+        a2_base[:, 0, 0] * a2_base[:, 1, 1] - a2_base[:, 0, 1] * a2_base[:, 0, 1],
+        1.0e-12,
+    )
+    inv_a2_h = np.empty((n, 2), dtype=np.float64)
+    inv_a2_h[:, 0] = (
+        a2_base[:, 1, 1] * geom.frac_core - a2_base[:, 0, 1] * geom.frac_perim
+    ) / det_a2
+    inv_a2_h[:, 1] = (
+        -a2_base[:, 0, 1] * geom.frac_core + a2_base[:, 0, 0] * geom.frac_perim
+    ) / det_a2
+    gamma_air = (
+        inv_a2_h[:, 0] * geom.alpha_diff_core
+        + inv_a2_h[:, 1] * (1.0 - geom.alpha_diff_core)
+    )
+    d_z0 = 1.0 / np.maximum(gamma_air, 1.0e-12)
     return ZoneLTI5StateParams(
         c_core=c_core,
         c_perim=c_perim,
@@ -772,4 +789,7 @@ def build_5state_params(
         a2_base=a2_base,
         c_prev_x=c_prev_x,
         c_out=c_out,
+        d_z0=d_z0,
+        inv_a2_h=inv_a2_h,
+        g_int_row_sum=g_int_row_sum,
     )
