@@ -704,9 +704,9 @@ def solve_plant_closed_form_v3(
     )
     t_aim = _apply_reachable_dcbf(t_aim_raw, t_air, l_reach, u_reach, cfg.gamma_cbf)
 
-    # Pin deadband-safe low-demand zones directly to t_free (eliminates over-actuation
-    # between supervisory refreshes).
-    no_plan_q = np.abs(q_target_0) < 150.0
+    # Pin truly zero-demand deadband zones directly to t_free without discarding
+    # supervisory pre-conditioning or light-load actions.
+    no_plan_q = np.abs(q_target_0) < 10.0
     if w_0 > 0.0:
         t_aim = np.where(no_plan_q & (t_free >= low_0) & (t_free <= high_0), t_free, t_aim)
         # Ensure zones drifting outside [low_0, high_0] always aim back inside even
@@ -721,21 +721,26 @@ def solve_plant_closed_form_v3(
     w_blk_fut = costate.w_blk_fut
     l_blk_fut = costate.l_blk_fut
     u_blk_fut = costate.u_blk_fut
-    tau_sat_fut = costate.tau_sat_fut
-    lam_energy = (
-        costate.lambda_energy
-        if costate.lambda_energy is not None
-        else np.zeros(v_zones, dtype=np.float64)
-    )
     has_fut = (
         z_blk_fut is not None
         and r_shift is not None
         and w_blk_fut is not None
         and l_blk_fut is not None
         and u_blk_fut is not None
-        and tau_sat_fut is not None
         and z_blk_fut.shape[1] > 0
     )
+    act_cols = np.flatnonzero(w_blk_fut > 0.0) if has_fut else np.empty(0, dtype=np.intp)
+    last_blk_len = int(cfg.block_sizes[-1]) if cfg.block_sizes else 36
+    last_blk_comf = (
+        bool(np.any(fc.comfort_active[-last_blk_len:]))
+        if fc.comfort_active.size > 0
+        else False
+    )
+    if fc.steps_to_next_comfort <= 108 and not last_blk_comf and v_zones > 0:
+        ramp = max(0.0, 1.0 - max(0, fc.steps_to_next_comfort - 84) / 24.0)
+        gamma_term = ramp * (0.6 / float(v_zones)) * 6.0
+    else:
+        gamma_term = 0.0
 
     v_max_all = np.clip(
         np.where(dec.zone_max_flows >= 0.2, dec.zone_max_flows, VAV_MAX_FLOW_M3S),
@@ -796,7 +801,6 @@ def solve_plant_closed_form_v3(
         q_tgt_a = q_target_0[z_slice]
         l_reach_a = l_reach[z_slice]
         u_reach_a = u_reach[z_slice]
-        lam_e_a = lam_energy[z_slice]
         l_guard_a = np.full(z_slice.size, low_0, dtype=np.float64) if w_0 > 0.0 else l_reach_a
 
         t_ret_init = float(np.mean(t_air_a))
@@ -809,31 +813,42 @@ def solve_plant_closed_form_v3(
             else np.zeros_like(t_pred_off)
         )
 
-        if has_fut:
-            tau_w_a = tau_sat_fut[z_slice] * w_blk_fut[None, :]
-            act_cols = np.flatnonzero(np.any(tau_w_a > 0.0, axis=0))
-        else:
-            tau_w_a = None
-            act_cols = np.empty(0, dtype=np.intp)
+        # Evaluate future Bellman comfort regret for the OFF action first so the
+        # fast short-circuit never skips an AHU that is needed to protect future blocks.
+        delta_off = t_pred_off - t_aim_a
+        fut_off = 0.0
+        if has_fut and act_cols.size > 0:
+            z_act = z_blk_fut[z_slice][:, act_cols]
+            r_act = r_shift[z_slice][:, act_cols]
+            w_act = w_blk_fut[act_cols]
+            l_act = l_blk_fut[z_slice][:, act_cols]
+            u_act = u_blk_fut[z_slice][:, act_cols]
+            fut_off = float(
+                np.sum(w_act[None, :] * _s_exact_vec(z_act + r_act * delta_off[:, None], l_act, u_act))
+            )
+        if has_fut and gamma_term > 0.0:
+            z_last_off = z_blk_fut[z_slice, -1] + r_shift[z_slice, -1] * delta_off
+            term_dev_off = np.maximum(
+                0.0,
+                np.maximum(fc.next_comfort_low - z_last_off, z_last_off - fc.next_comfort_high),
+            )
+            fut_off += 0.5 * gamma_term * float(np.sum(term_dev_off * term_dev_off))
 
         # Zero-load fast short-circuit: skip candidate grid completely on idle
         # nights, weekends, holidays, and deep-deadband shoulder steps.
         cold_outdoor = t_out_a < (t_ret_init - 5.0)
-        free_econ_precool = (t_out_a < (t_ret_init - 1.5)) and bool(np.any(lam_e_a > 1.0e-5))
         idle_unocc = (
             is_unocc
             and bool(np.all(dev_reach_off <= 0.15))
             and bool(np.all(np.abs(q_tgt_a) < 50.0))
-            and act_cols.size == 0
-            and (not free_econ_precool)
+            and fut_off <= 1.0e-12
         )
         idle_occ = (
             (not curr_on)
             and (w_0 > 0.0)
             and bool(np.all((t_pred_off >= low_0 + 0.03) & (t_pred_off <= high_0 - 0.03)))
             and bool(np.all(np.abs(q_tgt_a) < 50.0))
-            and act_cols.size == 0
-            and bool(np.all(np.abs(lam_e_a) < 1.0e-5))
+            and fut_off <= 1.0e-12
         )
         if idle_unocc or idle_occ:
             if fsm_state is not None and a_idx < fsm_state.ahu_is_on.size:
@@ -938,42 +953,26 @@ def solve_plant_closed_form_v3(
             else 0.0
         )
 
-        # One-sided saturated convex Bellman energy value: monotone in T along the
-        # shadow-price direction, bounded so it never rewards over-cooling past the
-        # opposite deadband edge or creates a false quadratic well around a stale t_aim.
-        band_lo_e = np.full(z_slice.size, low_0, dtype=np.float64) if w_0 > 0.0 else l_reach_a
-        band_hi_e = np.full(z_slice.size, high_0, dtype=np.float64) if w_0 > 0.0 else u_reach_a
-        t_e_floor = np.maximum(band_lo_e + 0.35, t_aim_a - 0.60)
-        t_e_ceil = np.minimum(band_hi_e - 0.35, t_aim_a + 0.60)
-        t_eff_on = np.where(
-            lam_e_a[None, :] > 0.0,
-            np.maximum(t_pred_on, t_e_floor[None, :]),
-            np.where(lam_e_a[None, :] < 0.0, np.minimum(t_pred_on, t_e_ceil[None, :]), t_pred_on),
-        )
-        t_eff_off = np.where(
-            lam_e_a > 0.0,
-            np.maximum(t_pred_off, t_e_floor),
-            np.where(lam_e_a < 0.0, np.minimum(t_pred_off, t_e_ceil), t_pred_off),
-        )
         delta_on = t_pred_on - t_aim_a[None, :]
-        delta_off = t_pred_off - t_aim_a
-        fut_on = (t_eff_on - t_aim_a[None, :]) @ lam_e_a
-        fut_off = float((t_eff_off - t_aim_a) @ lam_e_a)
-
-        if act_cols.size > 0 and tau_w_a is not None:
-            z_act = z_blk_fut[z_slice][:, act_cols]
-            r_act = r_shift[z_slice][:, act_cols]
-            tw_act = tau_w_a[:, act_cols]
-            l_act = l_blk_fut[z_slice][:, act_cols]
-            u_act = u_blk_fut[z_slice][:, act_cols]
-            fut_on = fut_on + np.sum(
-                tw_act[None, :, :]
-                * _s_exact_vec(z_act[None, :, :] + r_act[None, :, :] * delta_on[:, :, None], l_act[None, :, :], u_act[None, :, :]),
+        if has_fut and act_cols.size > 0:
+            fut_on = np.sum(
+                w_act[None, None, :]
+                * _s_exact_vec(
+                    z_act[None, :, :] + r_act[None, :, :] * delta_on[:, :, None],
+                    l_act[None, :, :],
+                    u_act[None, :, :],
+                ),
                 axis=(1, 2),
             )
-            fut_off += float(
-                np.sum(tw_act * _s_exact_vec(z_act + r_act * delta_off[:, None], l_act, u_act))
+        else:
+            fut_on = np.zeros(t_pred_on.shape[0], dtype=np.float64)
+        if has_fut and gamma_term > 0.0:
+            z_last_on = z_blk_fut[z_slice, -1][None, :] + r_shift[z_slice, -1][None, :] * delta_on
+            term_dev_on = np.maximum(
+                0.0,
+                np.maximum(fc.next_comfort_low - z_last_on, z_last_on - fc.next_comfort_high),
             )
+            fut_on = fut_on + 0.5 * gamma_term * np.sum(term_dev_on * term_dev_on, axis=1)
 
         v_ahu_on = np.sum(g_air_on, axis=1) / CAP_AIR_HVAC
         p_chill_on = CAP_AIR_HVAC * v_ahu_on * np.maximum(0.0, t_mix_2 - t_sup_2) / AHU_COOLING_COP

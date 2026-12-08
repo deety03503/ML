@@ -313,7 +313,7 @@ def step_forecaster_gp(
         & (hour >= idx.morning_start_hour)
         & (hour < idx.evening_start_hour)
     )
-    if holiday_active or scheduled_holiday_today:
+    if (holiday_active and dec.num_occupants <= 0.0) or scheduled_holiday_today:
         comfort = comfort & (future_day != 0)
     elif scheduled_holiday_soon:
         comfort = comfort & ~((future_day == 0) & (offsets >= 12))

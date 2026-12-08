@@ -280,11 +280,15 @@ class PhysROMBiEMPCPolicy:
                 self.cfg,
             )
         regime = (dec.weekday, dec.comfort_now, dec.hws_run_obs)
-        precond_window = (not dec.comfort_now) and (0 < fc.steps_to_next_comfort <= 8)
+        precond_window = (not dec.comfort_now) and (0 < fc.steps_to_next_comfort <= 12)
+        eff_stride = (
+            1
+            if precond_window
+            else (min(2, self.cfg.supervisory_stride) if dec.comfort_now else self.cfg.supervisory_stride)
+        )
         if (
             self.costate is None
-            or precond_window
-            or self.step_count % self.cfg.supervisory_stride == 0
+            or self.step_count % eff_stride == 0
             or self.warm_state.last_regime_key != regime
         ):
             self.ops = refresh_lti_ops_24h(

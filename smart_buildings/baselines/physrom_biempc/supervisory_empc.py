@@ -295,31 +295,80 @@ def compute_reachable_tube_5state(
         u_target[step] = next_u
         steps_to_comf[step] = steps_rem
 
-    q_cool_max = 2414.4 * np.maximum(1.0, free - 285.0)
+    # 5-node cold-wall & thermal-mass aware net recovery rates (K/step)
+    v_max_eff = (
+        np.clip(dec.zone_max_flows, 0.2, 2.0)
+        if dec.zone_max_flows.size == zones
+        else np.full(zones, 2.0, dtype=np.float64)
+    )
+    g_max_eff = 1207.2 * v_max_eff
+    d_z0 = (
+        params.d_z0
+        if params.d_z0 is not None and params.d_z0.size == zones
+        else (params.c_core + params.c_perim) / DT_SEC
+    )
+    denom = np.maximum(d_z0 + g_max_eff, 1.0)
+    g_m_tot = params.g_m_core + params.g_m_perim
+    g_ext_eff = np.where(
+        geom.has_ext_wall,
+        1.0
+        / (
+            1.0 / np.maximum(params.g_p_w1, 1.0e-6)
+            + 1.0 / np.maximum(params.g_w1_w2, 1.0e-6)
+            + 1.0 / np.maximum(params.g_w2_amb, 1.0e-6)
+        ),
+        0.0,
+    )
+    t_mass_hat = x_state[:, 2]
+    t_w1_hat = x_state[:, 3]
+
     return_temp = np.mean(free, axis=0)
     t_mix_min = np.minimum(0.70 * return_temp + 0.30 * fc.t_out_q10[:horizon], 305.0)
     # Boiler ramps at +2.5 K/step toward 350 K while AHUs stay OFF before arrival.
     t_w_avail = np.minimum(350.0, float(dec.t_water_k) + 2.5 * np.minimum(steps_to_comf, 16.0))
-    q_heat_max_1d = np.minimum(
-        560.8058 * np.maximum(0.0, t_w_avail - t_mix_min),
-        2414.4 * np.maximum(0.0, 308.15 - t_mix_min),
+    t_dis_cap = np.minimum(np.maximum(t_w_avail, 305.0), 308.15)
+    q_coil_cap_1d = 560.8058 * np.maximum(0.0, t_w_avail - t_mix_min)
+    q_heat_cap_room = np.minimum(
+        60000.0,
+        np.minimum(
+            g_max_eff[:, None] * np.maximum(0.0, t_dis_cap[None, :] - l_target[None, :]),
+            q_coil_cap_1d[None, :],
+        ),
     )
-    q_heat_max = np.broadcast_to(q_heat_max_1d[None, :], (zones, horizon))
+    q_sink_heat = (
+        params.g_p_w1[:, None] * np.maximum(0.0, l_target[None, :] - t_w1_hat[:, None])
+        + g_ext_eff[:, None] * np.maximum(0.0, l_target[None, :] - fc.t_out_q10[None, :horizon])
+        + g_m_tot[:, None] * np.maximum(0.0, l_target[None, :] - t_mass_hat[:, None])
+    )
+    r_heat_max = np.clip(
+        np.maximum(0.0, q_heat_cap_room - q_sink_heat) / denom[:, None],
+        0.02,
+        2.5,
+    )
 
-    g_step = np.zeros(zones, dtype=np.float64)
-    obs_pow = c_obs.copy()
-    for _ in range(12):
-        g_step += np.einsum("vi,vi->v", obs_pow, g_u_5)
-        obs_pow = np.einsum("vi,vij->vj", obs_pow, m5)
-    g_step = np.maximum(g_step, 0.0)
+    t_sup_cool_cap = np.minimum(285.0, fc.t_out_q10[:horizon])
+    q_cool_cap_room = np.minimum(
+        60000.0,
+        g_max_eff[:, None] * np.maximum(0.0, u_target[None, :] - t_sup_cool_cap[None, :]),
+    )
+    q_sink_cool = (
+        params.g_p_w1[:, None] * np.maximum(0.0, t_w1_hat[:, None] - u_target[None, :])
+        + g_ext_eff[:, None] * np.maximum(0.0, fc.t_out_q90[None, :horizon] - u_target[None, :])
+        + g_m_tot[:, None] * np.maximum(0.0, t_mass_hat[:, None] - u_target[None, :])
+    )
+    r_cool_max = np.clip(
+        np.maximum(0.0, q_cool_cap_room - q_sink_cool) / denom[:, None],
+        0.02,
+        2.5,
+    )
 
-    dt_cool = np.clip(cfg.reachable_tube_alpha * g_step[:, None] * q_cool_max, 0.5, 12.0)
-    dt_heat = np.clip(cfg.reachable_tube_alpha * g_step[:, None] * q_heat_max, 0.5, 12.0)
+    dt_heat = np.clip(12.0 * cfg.reachable_tube_alpha * r_heat_max, 0.24, 12.0)
+    dt_cool = np.clip(12.0 * cfg.reachable_tube_alpha * r_cool_max, 0.24, 12.0)
 
     # Smooth funnel closing cleanly to [band_low, band_high] at occupancy start (no 1-hour jump).
-    hours_scale = np.maximum(0.0, (steps_to_comf - 1.0) / 12.0)[None, :]
-    l_reach_unocc = np.clip(l_target[None, :] - dt_heat * hours_scale, 278.0, 305.0)
-    u_reach_unocc = np.clip(u_target[None, :] + dt_cool * hours_scale, 278.0, 305.0)
+    dk_steps = np.maximum(0.0, steps_to_comf - 1.0)[None, :]
+    l_reach_unocc = np.clip(l_target[None, :] - cfg.reachable_tube_alpha * r_heat_max * dk_steps, 278.0, 305.0)
+    u_reach_unocc = np.clip(u_target[None, :] + cfg.reachable_tube_alpha * r_cool_max * dk_steps, 278.0, 305.0)
     lower = np.where(comfort_flags[None, :], band_low[None, :], l_reach_unocc)
     upper = np.where(comfort_flags[None, :], band_high[None, :], u_reach_unocc)
     bad = lower > upper
