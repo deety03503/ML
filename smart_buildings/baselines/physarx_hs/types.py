@@ -124,10 +124,18 @@ class PhysARXHSConfig:
     holiday_max_hours: float = 0.50
     clock_tolerance_hours: float = 1.0e-6
     precond_min_hours: float = 0.25
-    precond_max_heat_hours: float = 3.5
+    precond_max_heat_hours: float = 4.5
     precond_max_cool_hours: float = 1.0
+    arctic_ramp_exponent: float = 0.70
+    # Economic TOU & Free-Economizer Pre-Cooling
+    enable_tou_precool: bool = True
+    tou_precool_start_hour: float = 9.0
+    tou_precool_end_hour: float = 12.0
+    tou_precool_max_depth_k: float = 1.5
+    econ_precool_start_hour: float = 8.0
+    econ_precool_depth_k: float = 1.0
 
-    # Layer 4: Air-Side Optimizer & ARX Cold-Slab Heat Guard
+    # Layer 4: Air-Side Optimizer, Symmetric ARX Slab Guards & Pulse Cycling
     gamma_persist: float = 12.5
     quad_tiebreak: float = 0.35
     sat_grid_step_k: float = 0.5
@@ -139,6 +147,13 @@ class PhysARXHSConfig:
     heat_guard_min_disagreement_k: float = 0.03
     heat_guard_max_prior_error_k: float = 0.05
     heat_guard_prev_reheat_w: float = 50.0
+    cool_guard_limit_k: float = 0.25
+    cool_guard_min_disagreement_k: float = 0.03
+    cool_guard_max_prior_error_k: float = 0.05
+    enable_pulse_cycling: bool = False
+    pulse_horizons: tuple[int, ...] = (2, 3)
+    pulse_band_guard_k: float = 0.50
+    pulse_improvement_tol: float = 0.90
 
     # Layer 5: Hydronics & Dual-Regime Smart Hot-Storage FSM
     pump_safety_factor: float = 1.001
@@ -156,13 +171,17 @@ class PhysARXHSConfig:
     enable_precharge: bool = False
     precharge_lead_extra_steps: int = 2
     precharge_window_hours: float = 3.5
-    # Hydronic-Air Coupling (Charge-Step Load Shifting & Dynamic Gas Weight)
+    # Hydronic-Air Coupling & Legacy Saturated-Coil Loop Optimizer
     release_gas_weight_scale: float = 0.15
     taper_gas_weight_scale: float = 0.25
     charge_shift_max_k: float = 0.35
     charge_shift_gas_efficiency: float = 0.80
     opportunistic_recharge_recent_steps: int = 6
     opportunistic_recharge_min_rem_hours: float = 0.50
+    enable_legacy_loop_opt: bool = True
+    loop_extra_flow_fraction: float = 1.0
+    loop_heat_rel_tol: float = 4.0e-6
+    loop_heat_abs_tol_w: float = 0.01
 
 
 @dataclass(frozen=True)
@@ -407,9 +426,14 @@ class AHUChoice:
     reheat: np.ndarray
     required_water_k: float
     reheat_sum_w: float
+    predicted: np.ndarray
     elec_power_w: float = 0.0
+    chiller_power_w: float = 0.0
     comfort_penalty: float = 0.0
     heat_guard_used: bool = False
+    cool_guard_used: bool = False
+    pulse_used: bool = False
+    pulse_horizon: int = 1
     load_shift_used: bool = False
 
 
@@ -424,6 +448,7 @@ class HydronicContext:
     dt_cool_k: float
     dt_heat_k: float
     effective_lam_gas_scale: float
+    is_charge_step_if_heating: bool
     is_precharge_buffer_step: bool
 
 
@@ -454,6 +479,9 @@ class HydronicState:
     precharge_steps: int = 0
     opportunistic_charge_steps: int = 0
     passive_coast_steps: int = 0
+    loop_adjusted_steps: int = 0
+    loop_estimated_gas_saved_wsteps: float = 0.0
+    loop_pump_extra_wsteps: float = 0.0
 
 
 @dataclass(slots=True)

@@ -1,4 +1,4 @@
-"""Layer 3: Occupancy/Holiday/Vacancy FSM, Adaptive Margin & Physics-Adaptive Pre-Conditioning."""
+"""Layer 3: Occupancy/Holiday/Vacancy FSM, Economic Pre-Cooling & Per-Zone Pre-Conditioning."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from .types import (
     MAX_DISCHARGE_K,
     MAX_RECIRCULATION,
     SUPPLY_AIR_MAX_K,
-    SUPPLY_AIR_MIN_K,
     WATER_VALVE_CAP_MAX,
     BandDecision,
     DecodedObs,
@@ -42,21 +41,20 @@ def _effective_max_flows(zone_max_flows: np.ndarray, idx: IndexMaps) -> np.ndarr
     return q_eff if q_eff is not None else zone_max_flows
 
 
-def _estimate_precond_hours(
+def _estimate_precond_hours_per_zone(
     temperature: np.ndarray,
     free_drift: np.ndarray,
     dec: DecodedObs,
     obs_state: ObserverState,
     idx: IndexMaps,
     cfg: PhysARXHSConfig,
-) -> tuple[float, float]:
-    """Estimate physics-adaptive heating and cooling preconditioning durations [hours]."""
-    l_comf, u_comf = idx.comfort_band
-    gain = np.maximum(obs_state.ref_theta[:, 5], 0.01) / 1000.0
+) -> np.ndarray:
+    """Estimate per-zone slab-aware heating preconditioning lead times [hours]."""
+    l_comf = idx.comfort_band[0]
+    gain = np.maximum(obs_state.ref_theta[:, 5], 0.01) * 1.0e-3
     q_eff = _effective_max_flows(dec.zone_max_flows, idx)
-
-    # Conservative heating rate across [T -> L_comf] accounting for envelope + cold floor slab sink
     slow = obs_state.slow_temperature if obs_state.slow_temperature is not None else temperature
+
     t_mid_heat = 0.5 * (np.minimum(temperature, l_comf) + l_comf)
     d_mid_heat = (
         free_drift
@@ -74,39 +72,15 @@ def _estimate_precond_hours(
     )
     g_heat = AIR_CAPACITY * q_heat
     h_heat = np.minimum(g_heat * np.maximum(MAX_DISCHARGE_K - t_sup_heat, 0.0), q_w_max)
-    t_next_heat = (t_mid_heat + d_mid_heat + gain * (g_heat * t_sup_heat + h_heat)) / (1.0 + gain * g_heat)
+    t_next_heat = (t_mid_heat + d_mid_heat + gain * (g_heat * t_sup_heat + h_heat)) / (
+        1.0 + gain * g_heat
+    )
     r_heat = np.maximum(t_next_heat - t_mid_heat, 0.04)
-    n_heat = np.maximum(l_comf - temperature, 0.0) / r_heat
-    h_air_heat = 1.25 * float(np.max(n_heat)) / 12.0
-    slab_deficit = max(0.0, idx.eco_band[0] - float(np.min(slow)))
-    h_slab_heat = (1.0 + 0.22 * slab_deficit) if slab_deficit > 2.0 else 0.0
-    h_pre_heat = float(
-        np.clip(
-            max(h_air_heat, h_slab_heat),
-            cfg.precond_min_hours,
-            cfg.precond_max_heat_hours,
-        )
-    )
-    cold_building = bool(
-        np.any(temperature < idx.eco_band[0] + 1.0) or np.any(slow < l_comf)
-    )
-    if dec.comfort_soon and cold_building:
-        h_pre_heat = max(h_pre_heat, 1.0)
+    h_air = 1.25 * (np.maximum(l_comf - temperature, 0.0) / r_heat) / 12.0
 
-    # Conservative cooling rate across the ramp [T -> U_comf] at T_sup = 285 K
-    t_mid_cool = 0.5 * (np.maximum(temperature, u_comf) + u_comf)
-    g_cool = AIR_CAPACITY * q_eff
-    t_next_cool = (t_mid_cool + free_drift + gain * g_cool * SUPPLY_AIR_MIN_K) / (1.0 + gain * g_cool)
-    r_cool = np.maximum(t_mid_cool - t_next_cool, 0.05)
-    n_cool = np.maximum(temperature - u_comf, 0.0) / r_cool
-    h_pre_cool = float(
-        np.clip(
-            1.25 * float(np.max(n_cool)) / 12.0,
-            cfg.precond_min_hours,
-            cfg.precond_max_cool_hours,
-        )
-    )
-    return h_pre_heat, h_pre_cool
+    slab_def = np.maximum(0.0, idx.eco_band[0] - slow)
+    h_slab = np.where(slab_def > 2.5, 1.0 + 0.25 * slab_def, 0.0)
+    return np.clip(np.maximum(h_air, h_slab), cfg.precond_min_hours, cfg.precond_max_heat_hours)
 
 
 def _smoothstep(p: float) -> float:
@@ -168,7 +142,9 @@ def compute_target_band(
             if state.midday_samples == 1:
                 state.midday_occ_ema = dec.num_occupants
             else:
-                state.midday_occ_ema = (1.0 - alpha_ema) * state.midday_occ_ema + alpha_ema * dec.num_occupants
+                state.midday_occ_ema = (
+                    (1.0 - alpha_ema) * state.midday_occ_ema + alpha_ema * dec.num_occupants
+                )
 
     # 3. Bayesian Holiday Confirmation (p_arr = 1/36 per 5-min step) + 30-min hard cap
     if (
@@ -205,7 +181,9 @@ def compute_target_band(
         state.empty_day_relaxed_steps += 1
     if physical_schedule_mode and state.afternoon_empty_locked:
         state.afternoon_locked_steps += 1
-    control_occupied = physical_schedule_mode and (not state.holiday_confirmed) and (not state.afternoon_empty_locked)
+    control_occupied = (
+        physical_schedule_mode and (not state.holiday_confirmed) and (not state.afternoon_empty_locked)
+    )
 
     # Adaptive per-zone comfort margin (0.04 K for stable zones <= 0.01 K error, 0.08 K base)
     err = obs_state.ref_prefit_error
@@ -222,7 +200,7 @@ def compute_target_band(
     precond_heat_hours = 0.0
 
     # ------------------------------------------------------------------
-    # Mode 1: Occupied comfort control
+    # Mode 1: Occupied comfort control + Economic TOU / Economizer Pre-Cooling
     # ------------------------------------------------------------------
     if control_occupied:
         low = np.full(idx.V, idx.comfort_band[0], dtype=np.float64)
@@ -252,6 +230,48 @@ def compute_target_band(
             low = np.where(collapsed, mid, low)
             high = np.where(collapsed, mid, high)
 
+        # Economic TOU & Free-Economizer Thermal-Mass Pre-Cooling (weekday mornings before 12:00 peak)
+        if cfg.enable_tou_precool and wd < 5:
+            # A. TOU Pre-Cooling (09:00-12:00 strictly on genuinely hot mechanical-cooling days
+            # where morning OAT already exceeds comfort high + 1 K, never on mild/winter days)
+            if cfg.tou_precool_start_hour - tol <= hour < cfg.tou_precool_end_hour - tol:
+                oat_mean = float(np.mean(dec.outside_ahu)) if dec.outside_ahu.size else 290.0
+                cooling_day = oat_mean > idx.comfort_band[1] + 1.0
+                if cooling_day:
+                    span_h = max(cfg.tou_precool_end_hour - cfg.tou_precool_start_hour, 0.25)
+                    p_tou = float(np.clip((hour - cfg.tou_precool_start_hour) / span_h, 0.0, 1.0))
+                    hot_scale = float(
+                        np.clip((oat_mean - idx.comfort_band[1]) / 10.0, 0.35, 1.0)
+                    )
+                    drop_k = p_tou * hot_scale * cfg.tou_precool_max_depth_k
+                    if drop_k > 0.02:
+                        warm_safe = (free_drift > 0.02) & (temperature > low + 1.0)
+                        if np.any(warm_safe):
+                            high_pc = np.maximum(low + 1.0, high - drop_k)
+                            high = np.where(warm_safe, np.minimum(high, high_pc), high)
+
+            # B. Free-Economizer Pre-Cooling (08:00-12:00 only on warm mornings >= comfort_low - 2 K
+            # when rooms are already trending warm near high band, never on cold winter mornings)
+            if cfg.econ_precool_start_hour - tol <= hour < cfg.tou_precool_end_hour - tol:
+                span_e = max(cfg.tou_precool_end_hour - cfg.econ_precool_start_hour, 0.25)
+                p_econ = float(np.clip((hour - cfg.econ_precool_start_hour) / span_e, 0.0, 1.0))
+                econ_drop = p_econ * cfg.econ_precool_depth_k
+                if econ_drop > 0.05:
+                    for a_i, grp in enumerate(idx.groups):
+                        if grp.size == 0:
+                            continue
+                        oat_a = float(dec.outside_ahu[a_i])
+                        t_grp = temperature[grp]
+                        lo_grp = low[grp]
+                        if (
+                            idx.comfort_band[0] - 2.0 <= oat_a < float(np.min(t_grp)) - 1.5
+                            and float(np.min(t_grp - lo_grp)) > 1.0
+                            and float(np.mean(free_drift[grp])) > 0.04
+                            and float(np.max(t_grp - high[grp])) > -0.8
+                        ):
+                            hi_grp = np.maximum(lo_grp + 1.0, high[grp] - econ_drop)
+                            high[grp] = np.minimum(high[grp], hi_grp)
+
         if recovery > 1.0:
             low = np.minimum(low, temperature + np.maximum((low - temperature) / recovery, 0.0))
             high = np.maximum(high, temperature - np.maximum((temperature - high) / recovery, 0.0))
@@ -272,67 +292,70 @@ def compute_target_band(
         )
 
     # ------------------------------------------------------------------
-    # Mode 2 & 3: Deep Standby [262, 307] K or Slab-Aware Pre-Conditioning
+    # Mode 2 & 3: Deep Standby [262, 307] K or Per-Zone Slab-Aware Pre-Conditioning
     # ------------------------------------------------------------------
     low = np.full(idx.V, cfg.standby_min_k, dtype=np.float64)
     high = np.full(idx.V, cfg.standby_max_k, dtype=np.float64)
     slow = obs_state.slow_temperature if obs_state.slow_temperature is not None else temperature
-    deep_freeze = (float(np.min(temperature)) < idx.eco_band[0] - 2.0) or (
-        float(np.min(slow)) < idx.eco_band[0] - 3.0
-    )
+    frozen_mask = (temperature < idx.eco_band[0] - 2.0) | (slow < idx.eco_band[0] - 3.0)
     step_h = 1.0 / 12.0
 
     if dec.comfort_soon and 0.0 < rem_to_start_hours <= 1.0 + tol:
-        # Inside simulator's exact 1-hour pre-start window (never fires on holidays/weekends).
-        # Align Smoothstep by 1 step (5 min) so the 05:55 action lands T(06:00) cleanly inside band.
+        # Exact 1-hour pre-start window (never fires on holidays/weekends).
+        # 1-step-aligned Smoothstep so 05:55 lands T(06:00) cleanly inside band.
         in_precond = True
         precond_heat_hours = 1.0
         p = float(np.clip(1.0 - max(rem_to_start_hours - step_h, 0.0) / (1.0 - step_h), 0.0, 1.0))
         s = _smoothstep(p)
         target_low_comf = idx.comfort_band[0] + margin
         target_high_comf = idx.comfort_band[1] - margin
+
         low = idx.eco_band[0] + s * (target_low_comf - idx.eco_band[0])
-        high = idx.eco_band[1] - s * (idx.eco_band[1] - target_high_comf)
-        if deep_freeze:
-            h_pre_heat, _ = _estimate_precond_hours(
+        # Smooth Cooling Pre-Start anchored at per-zone slab temperature (eliminates 05:05 fan spike)
+        start_hi = np.maximum(idx.eco_band[1], np.minimum(cfg.standby_max_k, slow))
+        high = start_hi - s * (start_hi - target_high_comf)
+
+        if bool(np.any(frozen_mask)):
+            h_need = _estimate_precond_hours_per_zone(
                 temperature, free_drift, dec, obs_state, idx, cfg
             )
-            precond_heat_hours = max(1.0, h_pre_heat)
-            if h_pre_heat > 1.0:
-                p_arc = float(
-                    np.clip(
-                        1.0 - max(rem_to_start_hours - step_h, 0.0) / max(h_pre_heat - step_h, step_h),
-                        0.0,
-                        1.0,
-                    )
+            precond_heat_hours = max(1.0, float(np.max(h_need[frozen_mask])))
+            ext_z = frozen_mask & (h_need > 1.0)
+            if bool(np.any(ext_z)):
+                p_arc = np.clip(
+                    1.0 - max(rem_to_start_hours - step_h, 0.0) / np.maximum(h_need[ext_z] - step_h, step_h),
+                    0.0,
+                    1.0,
                 )
-                start_t = min(idx.eco_band[0], max(cfg.standby_min_k, float(np.percentile(temperature, 10))))
-                low = np.maximum(low, start_t + p_arc * (target_low_comf - start_t))
+                s_arc = np.where(
+                    h_need[ext_z] > 1.5, np.power(p_arc, cfg.arctic_ramp_exponent), p_arc
+                )
+                start_t = np.minimum(idx.eco_band[0], np.maximum(cfg.standby_min_k, slow[ext_z]))
+                low[ext_z] = np.maximum(low[ext_z], start_t + s_arc * (target_low_comf[ext_z] - start_t))
     elif (
         next_day_is_workday
         and 1.0 + tol < rem_to_start_hours <= cfg.precond_max_heat_hours + tol
-        and deep_freeze
+        and bool(np.any(frozen_mask))
     ):
-        # Slab-aware Arctic deep-freeze pre-heating (starts up to 3.5 h before 06:00)
-        h_pre_heat, _ = _estimate_precond_hours(
+        # Per-zone slab-aware Arctic deep-freeze pre-heating (warm zones stay OFF until 05:00)
+        h_need = _estimate_precond_hours_per_zone(
             temperature, free_drift, dec, obs_state, idx, cfg
         )
-        precond_heat_hours = h_pre_heat
-        if h_pre_heat > 1.0 and rem_to_start_hours <= h_pre_heat + tol:
+        precond_heat_hours = float(np.max(h_need[frozen_mask]))
+        act = frozen_mask & (h_need > 1.0) & (rem_to_start_hours <= h_need + tol)
+        if bool(np.any(act)):
+            in_precond = True
             target_low_comf = idx.comfort_band[0] + margin
-            cold_z = temperature < target_low_comf
-            if np.any(cold_z):
-                in_precond = True
-                p_arc = float(
-                    np.clip(
-                        1.0 - max(rem_to_start_hours - step_h, 0.0) / max(h_pre_heat - step_h, step_h),
-                        0.0,
-                        1.0,
-                    )
-                )
-                start_t = min(idx.eco_band[0], max(cfg.standby_min_k, float(np.percentile(temperature, 10))))
-                ramp_arc = start_t + p_arc * (target_low_comf - start_t)
-                low[cold_z] = np.maximum(low[cold_z], ramp_arc[cold_z])
+            p_arc = np.clip(
+                1.0 - max(rem_to_start_hours - step_h, 0.0) / np.maximum(h_need[act] - step_h, step_h),
+                0.0,
+                1.0,
+            )
+            s_arc = np.where(
+                h_need[act] > 1.5, np.power(p_arc, cfg.arctic_ramp_exponent), p_arc
+            )
+            start_t = np.minimum(idx.eco_band[0], np.maximum(cfg.standby_min_k, slow[act]))
+            low[act] = np.maximum(low[act], start_t + s_arc * (target_low_comf[act] - start_t))
 
     if in_precond:
         if recovery > 1.0:

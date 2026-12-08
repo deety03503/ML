@@ -15,9 +15,12 @@ from .mapping import (
 from .types import (
     BOILER_K_TANK_WK,
     BOILER_UA_LOSS_WK,
+    CAP_WATER,
     FLOW_PRODUCT_TOLERANCE,
     HWS_MAX_DP_BAR,
+    KV_MAX_M3S_PER_SQRT_BAR,
     MAX_DISCHARGE_K,
+    PUMP_PA_OVER_EFF,
     WATER_TEMP_MAX_K,
     WATER_TEMP_MIN_K,
     WATER_VALVE_CAP_MAX,
@@ -162,9 +165,11 @@ def prepare_hydronic_step(
             and water_obs_k > WATER_TEMP_MIN_K + 8.0
         )
         eff_gas_scale = cfg.taper_gas_weight_scale if in_taper else 1.0
+        is_charge_step = not in_taper
         is_precharge_buf = False
     elif mode == "legacy_follower":
         will_charge = (water_obs_k < low_thresh_res) or (state.charging and water_obs_k < high_stop)
+        is_charge_step = will_charge
         if will_charge:
             eff_gas_scale = 1.0
             is_precharge_buf = False
@@ -181,6 +186,7 @@ def prepare_hydronic_step(
     else:
         # Unknown mode (first 1-2 steps): keep neutral gas pricing and no load shift
         eff_gas_scale = 1.0
+        is_charge_step = (water_obs_k < low_thresh_res) or (state.charging and water_obs_k < high_stop)
         is_precharge_buf = False
 
     return HydronicContext(
@@ -191,6 +197,7 @@ def prepare_hydronic_step(
         dt_cool_k=dt_cool,
         dt_heat_k=dt_heat,
         effective_lam_gas_scale=eff_gas_scale,
+        is_charge_step_if_heating=is_charge_step,
         is_precharge_buffer_step=is_precharge_buf,
     )
 
@@ -206,6 +213,8 @@ def solve_hydronics_and_hot_storage(
     supply: np.ndarray,
     reheat: np.ndarray,
     required_water_k: float,
+    lam_elec: float,
+    lam_gas: float,
     idx: IndexMaps,
     cfg: PhysARXHSConfig,
 ) -> HydronicDecision:
@@ -215,6 +224,17 @@ def solve_hydronics_and_hot_storage(
     # 1. Pump pressure & valve optimization with float32 upward quantization (Section 7.1)
     reheat_arr = np.asarray(reheat, dtype=np.float64)
     total_reheat = float(np.sum(reheat_arr))
+    valves_dec = np.zeros(idx.V, dtype=np.float64)
+    supply_arr = np.asarray(supply, dtype=np.float64)
+    cond_arr = np.asarray(conductance, dtype=np.float64)
+    water_gap = np.maximum(water_obs_k - supply_arr, 0.0)
+    valve_rng = idx.valve_range
+    press_rng = idx.hws_press_range
+    valve_cap = min(1.0, valve_rng.max_native)
+    if not math.isfinite(valve_cap) or valve_cap <= 0.0:
+        valve_cap = 1.0
+    max_dp_allowed = min(HWS_MAX_DP_BAR, press_rng.max_native)
+    min_dp_allowed = max(0.0, press_rng.min_native)
 
     if total_reheat <= 1.0e-8:
         # Fast zero-reheat path (nights, weekends, cooling seasons)
@@ -225,18 +245,7 @@ def solve_hydronics_and_hot_storage(
         actual_reheat = np.zeros(idx.V, dtype=np.float64)
         actual_req_k = WATER_TEMP_MIN_K
     else:
-        supply_arr = np.asarray(supply, dtype=np.float64)
-        cond_arr = np.asarray(conductance, dtype=np.float64)
-        water_gap = np.maximum(water_obs_k - supply_arr, 0.0)
         valve_need = reheat_arr / (WATER_VALVE_CAPACITY * np.maximum(water_obs_k - supply_arr, 1.0))
-
-        valve_rng = idx.valve_range
-        press_rng = idx.hws_press_range
-        valve_cap = min(1.0, valve_rng.max_native)
-        if not math.isfinite(valve_cap) or valve_cap <= 0.0:
-            valve_cap = 1.0
-        max_dp_allowed = min(HWS_MAX_DP_BAR, press_rng.max_native)
-        min_dp_allowed = max(0.0, press_rng.min_native)
 
         max_vneed = float(np.max(valve_need)) if valve_need.size else 0.0
         dp_min = (max_vneed / valve_cap) ** 2
@@ -458,6 +467,76 @@ def solve_hydronics_and_hot_storage(
                     water_sp_k = WATER_TEMP_MIN_K
                     state.held_water_target = None
             state.passive_coast_steps += 1
+
+    # 2b. Dual-Regime Saturated-Coil Loop Optimizer (strictly legacy_follower ONLY;
+    # disabled 100% under energy_balance = True to prevent wasted pump electricity)
+    if (
+        cfg.enable_legacy_loop_opt
+        and mode == "legacy_follower"
+        and hws_run == 1
+        and total_reheat > 10.0
+        and cfg.loop_extra_flow_fraction > 0.0
+    ):
+        gap = water_obs_k - water_sp_k
+        if gap > 1.0:
+            coil_cap = cond_arr * np.maximum(MAX_DISCHARGE_K - supply_arr, 0.0)
+            tol_w = cfg.loop_heat_abs_tol_w + cfg.loop_heat_rel_tol * actual_reheat
+            saturated = (
+                (actual_reheat > 10.0)
+                & (coil_cap > 0.0)
+                & (np.abs(actual_reheat - coil_cap) <= tol_w)
+            )
+            sat_count = int(np.sum(saturated))
+            if sat_count > 0:
+                kv = KV_MAX_M3S_PER_SQRT_BAR
+                flow_before = kv * math.sqrt(max(dp_final, 0.0)) * valves_dec
+                total_heat = float(np.sum(actual_reheat))
+                total_before = float(np.sum(flow_before))
+                zero_flow_gas = total_heat / (CAP_WATER * gap)
+                extra_req = cfg.loop_extra_flow_fraction * max(0.0, zero_flow_gas - total_before)
+                if extra_req > 1.0e-10:
+                    unsat_flow = float(np.sum(flow_before[~saturated]))
+                    target_p = (
+                        (total_before + extra_req - unsat_flow)
+                        / max(sat_count * kv * valve_cap, 1.0e-12)
+                    ) ** 2
+                    cand_p = min(max_dp_allowed, max(dp_final, target_p))
+                    enc_p = encode_action_upward_scalar(cand_p, press_rng)
+                    act_p = float(decode_action_value(enc_p, press_rng))
+                    if math.isfinite(act_p) and 0.0 < act_p <= max_dp_allowed + 1.0e-9:
+                        sqrt_act_p = math.sqrt(act_p)
+                        max_fl = kv * sqrt_act_p * valve_cap
+                        avail = np.where(saturated, np.maximum(max_fl - flow_before, 0.0), 0.0)
+                        avail_sum = float(np.sum(avail))
+                        if avail_sum > 1.0e-10:
+                            frac = min(1.0, extra_req / avail_sum)
+                            wanted_fl = flow_before + frac * avail
+                            wanted_v = np.clip(wanted_fl / (kv * sqrt_act_p), 0.0, valve_cap)
+                            enc_v = encode_action_upward_array(wanted_v, valve_rng)
+                            act_v = np.clip(
+                                np.asarray(decode_action_value(enc_v, valve_rng), dtype=np.float64),
+                                0.0,
+                                valve_cap,
+                            )
+                            flow_after = kv * sqrt_act_p * act_v
+                            heat_after = np.minimum(CAP_WATER * flow_after * water_gap, coil_cap)
+                            diffs = np.abs(heat_after - actual_reheat)
+                            if bool(np.all(np.isfinite(heat_after))) and not bool(np.any(diffs > tol_w)):
+                                total_after = float(np.sum(flow_after))
+                                gas_before = max(0.0, total_heat - CAP_WATER * total_before * gap)
+                                gas_after = max(
+                                    0.0, float(np.sum(heat_after)) - CAP_WATER * total_after * gap
+                                )
+                                pump_extra = (act_p * total_after - dp_final * total_before) * PUMP_PA_OVER_EFF
+                                saving = lam_gas * (gas_before - gas_after) - lam_elec * pump_extra
+                                if math.isfinite(saving) and saving > 1.0e-9:
+                                    dp_final = act_p
+                                    encoded_dp = enc_p
+                                    encoded_valves = enc_v
+                                    actual_reheat = heat_after
+                                    state.loop_adjusted_steps += 1
+                                    state.loop_estimated_gas_saved_wsteps += gas_before - gas_after
+                                    state.loop_pump_extra_wsteps += pump_extra
 
     # 3. Encode water setpoint to float32 and update previous-step state
     water_sp_k = float(

@@ -43,6 +43,7 @@ from smart_buildings.baselines.pid import PIDPolicy
 # pid_plus.py also defines the intermediate classes PIDWaterResetPolicy is built
 # from. They are base classes, not runnable policies, so only the leaf is
 # imported here.
+from smart_buildings.baselines.hs348_physarx import HS348PhysARXPolicy
 from smart_buildings.baselines.pg_aempc import PGAEMPCPolicy
 from smart_buildings.baselines.pg_rl_mpc import PGRLMPCPolicy
 from smart_buildings.baselines.physarx_hs import PhysARXHSPolicy
@@ -94,6 +95,7 @@ from smart_buildings.smart_control.utils.scenario_generator import (
 # There is no learned baseline, and no policy here requires torch.
 POLICY_MAP: dict[str, type[Any]] = {
     "transfer": TransferPolicy,
+    "hs348_physarx": HS348PhysARXPolicy,
     "pg_rl_mpc": PGRLMPCPolicy,
     "pg_aempc": PGAEMPCPolicy,
     "physarx_hs": PhysARXHSPolicy,

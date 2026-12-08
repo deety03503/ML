@@ -257,6 +257,10 @@ def _choose_ahu_plain(
             reheat=np.zeros(n_g, dtype=np.float64),
             required_water_k=WATER_TEMP_MIN_K,
             reheat_sum_w=0.0,
+            predicted=t_free.copy(),
+            elec_power_w=0.0,
+            chiller_power_w=0.0,
+            comfort_penalty=0.0,
             heat_guard_used=False,
         )
 
@@ -367,7 +371,9 @@ def _choose_ahu_plain(
             reheat=np.zeros(n_g, dtype=np.float64),
             required_water_k=WATER_TEMP_MIN_K,
             reheat_sum_w=0.0,
+            predicted=t_free.copy(),
             elec_power_w=0.0,
+            chiller_power_w=0.0,
             comfort_penalty=off_penalty,
             heat_guard_used=False,
         )
@@ -384,7 +390,9 @@ def _choose_ahu_plain(
         reheat=best_reheat,
         required_water_k=WATER_TEMP_MIN_K,
         reheat_sum_w=float(np.sum(best_reheat)) if any_reheat else 0.0,
+        predicted=predicted[best].copy(),
         elec_power_w=float(elec_power[best]),
+        chiller_power_w=float(p_chill[best]),
         comfort_penalty=float(thermal_penalty[best]),
         heat_guard_used=False,
     )
@@ -473,9 +481,14 @@ def choose_ahu_action(
             reheat=empty,
             required_water_k=WATER_TEMP_MIN_K,
             reheat_sum_w=0.0,
+            predicted=empty,
             elec_power_w=0.0,
+            chiller_power_w=0.0,
             comfort_penalty=0.0,
             heat_guard_used=False,
+            cool_guard_used=False,
+            pulse_used=False,
+            pulse_horizon=1,
             load_shift_used=False,
         )
 
@@ -510,8 +523,9 @@ def choose_ahu_action(
         return choice
 
     lo_for_water = lo_g
+    hi_safe = hi_g
 
-    # Section 6.5: Refined ARX Cold-Slab Heat Guard (first 2 hours of occupied service)
+    # Section 6.5: Symmetric ARX Slab Guards (Cold-Slab Heat Guard & Hot-Slab Cool Guard, first 2h)
     if (
         band.control_occupied
         and 0.0 <= band.elapsed_hours < cfg.heat_guard_hours
@@ -521,6 +535,10 @@ def choose_ahu_action(
     ):
         last_entry = obs_state.history[-1]
         prev_reheat_g = last_entry.reheat[group]
+        prev_cond_g = last_entry.conductance[group]
+        prev_sup_g = last_entry.supply[group]
+
+        # 6.5a: Cold-Slab Heat Guard
         if bool(np.any(prev_reheat_g > cfg.heat_guard_prev_reheat_w)):
             arx_err_g = obs_state.arx_prefit_error[group]
             qualified = (
@@ -531,8 +549,6 @@ def choose_ahu_action(
             )
             if bool(np.any(qualified)):
                 prev_delta_g = t_g - obs_state.arx_observed[group]
-                prev_cond_g = last_entry.conductance[group]
-                prev_sup_g = last_entry.supply[group]
                 arx_theta_g = obs_state.arx_theta[group]
                 arx_res_g = obs_state.arx_residual[group]
                 phys_mode = band.physical_schedule_mode
@@ -623,53 +639,290 @@ def choose_ahu_action(
                         choice.heat_guard_used = True
                         lo_for_water = np.minimum(hi_g - 0.05, lo_g + best_lift)
 
-    # Section 6.6: Synchronized Charge-Step Load Shifting (final release step in legacy_follower)
-    if (
-        hyd_ctx.is_precharge_buffer_step
-        and choice.run == 1
-        and choice.reheat_sum_w > 10.0
-        and cfg.charge_shift_max_k > 0.0
-    ):
-        cold_mask = ((t_g + d_g) < (lo_for_water + 0.05)) & (d_g < -0.005)
-        if bool(np.any(cold_mask)):
-            delta_shift = np.where(
-                cold_mask,
-                np.clip(-d_g + 0.03, 0.0, cfg.charge_shift_max_k),
-                0.0,
+        # 6.5b: Symmetric Hot-Slab Cool Guard (eliminates 06:05-06:20 hot-slab overshoot)
+        elif choice.reheat_sum_w <= 10.0 and bool(np.any((prev_cond_g > 10.0) & (prev_sup_g < t_g - 0.5))):
+            arx_err_g = obs_state.arx_prefit_error[group]
+            qualified = (
+                obs_state.storage_gate[group]
+                & np.isfinite(arx_err_g)
+                & (arx_err_g < cfg.cool_guard_max_prior_error_k)
+                & (prev_cond_g > 10.0)
+                & (prev_sup_g < t_g - 0.5)
             )
-            lo_shifted = np.maximum(
-                lo_for_water,
-                np.minimum(hi_g - 0.50, lo_for_water + delta_shift),
-            )
-            if bool(np.any(lo_shifted > lo_for_water + 1.0e-4)):
-                shifted = _choose_ahu_plain(
+            if bool(np.any(qualified)):
+                prev_delta_g = t_g - obs_state.arx_observed[group]
+                arx_theta_g = obs_state.arx_theta[group]
+                arx_res_g = obs_state.arx_residual[group]
+                phys_mode = band.physical_schedule_mode
+
+                pred0 = storage_temperature_step(
                     t_g,
-                    d_g,
-                    lo_shifted,
-                    hi_g,
-                    capacity,
-                    response,
-                    area_weights,
+                    prev_delta_g,
+                    prev_cond_g,
+                    prev_sup_g,
+                    prev_reheat_g,
+                    choice.conductance,
+                    choice.supply,
+                    choice.reheat,
                     outside,
-                    water_temp_k,
-                    lam_elec,
-                    lam_gas_eff,
-                    w_comf,
-                    cache,
-                    cfg,
+                    phys_mode,
+                    arx_theta_g,
+                    arx_res_g,
                 )
-                if shifted.run == 1:
-                    delta_reheat = shifted.reheat_sum_w - choice.reheat_sum_w
-                    delta_elec = shifted.elec_power_w - choice.elec_power_w
-                    if (
-                        delta_reheat > 10.0
-                        and shifted.comfort_penalty <= choice.comfort_penalty + 1.0e-6
-                        and lam_elec * delta_elec
-                        < cfg.charge_shift_gas_efficiency * lam_gas * delta_reheat
-                    ):
-                        prev_hg = choice.heat_guard_used
-                        choice = shifted
-                        choice.heat_guard_used = prev_hg
+                overshoot = np.maximum(pred0 - hi_g, 0.0)
+                eligible = (
+                    qualified
+                    & np.isfinite(pred0)
+                    & (overshoot > cfg.cool_guard_min_disagreement_k)
+                )
+                if bool(np.any(eligible)):
+                    best_choice = choice
+                    best_loss = float(np.sum(overshoot[eligible]))
+                    best_pred = pred0
+                    cumulative = np.zeros(group.size, dtype=np.float64)
+                    best_drop = cumulative.copy()
+                    arx_denom = np.maximum(1.0 + arx_theta_g[:, 1] * 0.05, 0.1)
+                    arx_resp_g = arx_theta_g[:, 5] / arx_denom
+                    limit_k = float(cfg.cool_guard_limit_k)
+
+                    for _ in range(cfg.heat_guard_passes):
+                        gap = np.maximum(best_pred - hi_g, 0.0)
+                        increment = _heating_target_increment(
+                            gap, response, arx_resp_g, best_choice.conductance
+                        )
+                        cumulative = np.where(
+                            eligible,
+                            np.minimum(cumulative + np.clip(increment, 0.0, limit_k), limit_k),
+                            0.0,
+                        )
+                        requested_hi_g = np.maximum(lo_for_water + 0.05, hi_g - cumulative)
+                        candidate = _choose_ahu_plain(
+                            t_g,
+                            d_g,
+                            lo_for_water,
+                            requested_hi_g,
+                            capacity,
+                            response,
+                            area_weights,
+                            outside,
+                            water_temp_k,
+                            lam_elec,
+                            lam_gas_eff,
+                            w_comf,
+                            cache,
+                            cfg,
+                        )
+                        if candidate.run == 0:
+                            break
+                        revised = storage_temperature_step(
+                            t_g,
+                            prev_delta_g,
+                            prev_cond_g,
+                            prev_sup_g,
+                            prev_reheat_g,
+                            candidate.conductance,
+                            candidate.supply,
+                            candidate.reheat,
+                            outside,
+                            phys_mode,
+                            arx_theta_g,
+                            arx_res_g,
+                        )
+                        loss = float(np.sum(np.maximum(revised[eligible] - hi_g[eligible], 0.0)))
+                        if not math.isfinite(loss) or loss >= best_loss - 1.0e-6:
+                            break
+                        best_choice = candidate
+                        best_loss = loss
+                        best_pred = revised
+                        best_drop = cumulative.copy()
+
+                    if best_choice is not choice:
+                        choice = best_choice
+                        choice.cool_guard_used = True
+                        hi_safe = np.maximum(lo_for_water + 0.05, hi_g - best_drop)
+
+    # Section 6.6: Legacy Charge-Step Load Shifting (always active on legacy_follower buffer steps)
+    # and optional Group-Coherent Pulse-Width Duty Cycling (opt-in via cfg.enable_pulse_cycling;
+    # disabled by default under energy_balance=True where 1-step exact optimality dominates).
+    legacy_buffer_shift = (
+        hyd_ctx.boiler_mode == "legacy_follower" and hyd_ctx.is_precharge_buffer_step
+    )
+    if (
+        (cfg.enable_pulse_cycling or legacy_buffer_shift)
+        and choice.run == 1
+        and band.control_occupied
+        and band.rem_to_end_hours > 0.25
+        and choice.comfort_penalty <= 0.02
+    ):
+        t_free_g = t_g + d_g
+        is_heat_mode = (choice.reheat_sum_w > 10.0) and not bool(np.any(t_free_g > hi_safe))
+        is_cool_mode = (
+            cfg.enable_pulse_cycling
+            and (choice.reheat_sum_w <= 10.0)
+            and bool(np.any(t_free_g > hi_safe))
+            and not bool(np.any(t_free_g < lo_for_water))
+        )
+        # Never pulse heating upward on a billed legacy_follower charge step
+        if is_heat_mode and hyd_ctx.boiler_mode == "legacy_follower" and hyd_ctx.is_charge_step_if_heating:
+            is_heat_mode = False
+        if not cfg.enable_pulse_cycling and not legacy_buffer_shift:
+            is_heat_mode = False
+
+        # Ventilation Floor-Trap Gate: by Jensen's inequality, pulsing only beats steady-state
+        # when the AHU is trapped near the minimum ventilation floor (<= 1.5x min flow)
+        # or on a legacy_follower pre-charge buffer step.
+        if is_heat_mode or is_cool_mode:
+            base_flow_sum = float(np.sum(choice.conductance)) * _INV_AIR_CAPACITY
+            min_flow_group = (
+                float(np.sum(capacity)) * MIN_DAMPER * math.sqrt(MIN_PRESSURE * _INV_DESIGN_PRESSURE)
+            )
+            at_vent_floor = base_flow_sum <= 1.5 * max(min_flow_group, 1.0e-6)
+            if not at_vent_floor and not (is_heat_mode and legacy_buffer_shift):
+                is_heat_mode = False
+                is_cool_mode = False
+
+        if is_heat_mode or is_cool_mode:
+            rem_steps_int = max(1, int(math.floor(band.rem_to_end_hours * 12.0)))
+            theta_1_g = obs_state.ref_theta[group, 1]
+            theta_2_g = obs_state.ref_theta[group, 2]
+            c2_g = 0.2 * theta_2_g
+            ua_g = (theta_1_g * 0.05) * (1000.0 / response)
+
+            cold_drift = d_g < -0.002
+            warm_drift = d_g > 0.002
+            if is_heat_mode:
+                drift_mask = cold_drift
+                lam_fuel = lam_gas_eff
+            else:
+                drift_mask = warm_drift
+                lam_fuel = lam_elec * _INV_COOLING_COP
+
+            if bool(np.any(drift_mask)) and rem_steps_int >= 2:
+                def _discrete_coast_steps(t_pred: np.ndarray) -> int:
+                    # All-zone noise wake-up guard (0.04 K): if any zone sits right on a band
+                    # boundary, normal 5-min disturbance will wake the AHU on the very next step.
+                    m_lo_all = t_pred - lo_for_water
+                    m_hi_all = hi_safe - t_pred
+                    if is_heat_mode and bool(np.any(m_lo_all < 0.04)):
+                        return 1
+                    if is_cool_mode and bool(np.any(m_hi_all < 0.04)):
+                        return 1
+                    h_eff = float(rem_steps_int)
+                    if bool(np.any(cold_drift)):
+                        # 0.60x fast air-to-wall snap-back discount on sudden 5-min air jumps
+                        m_lo = 0.60 * np.maximum(m_lo_all, 0.0)
+                        slab_lo = c2_g * np.maximum(t_pred - t_g, 0.0)
+                        eff_lo = np.maximum(-d_g + slab_lo, 0.008)
+                        h_eff = min(h_eff, float(np.min(1.0 + m_lo[cold_drift] / eff_lo[cold_drift])))
+                    if bool(np.any(warm_drift)):
+                        m_hi = 0.60 * np.maximum(m_hi_all, 0.0)
+                        slab_hi = c2_g * np.maximum(t_g - t_pred, 0.0)
+                        eff_hi = np.maximum(d_g + slab_hi, 0.008)
+                        h_eff = min(h_eff, float(np.min(1.0 + m_hi[warm_drift] / eff_hi[warm_drift])))
+                    return min(max(1, int(math.floor(h_eff))), rem_steps_int)
+
+                h_base = _discrete_coast_steps(choice.predicted)
+                j_base_energy = lam_elec * choice.elec_power_w + lam_gas_eff * choice.reheat_sum_w
+                base_amortized = j_base_energy / float(h_base)
+                best_amortized = cfg.pulse_improvement_tol * base_amortized
+                best_pulse = None
+                best_h = h_base
+
+                if not cfg.enable_pulse_cycling:
+                    horizons = (2,)
+                elif is_heat_mode and legacy_buffer_shift and 2 not in cfg.pulse_horizons:
+                    horizons = (2,) + cfg.pulse_horizons
+                else:
+                    horizons = cfg.pulse_horizons
+                legacy_shift_bonus_base = (
+                    cfg.charge_shift_gas_efficiency
+                    * max(0.0, lam_gas - lam_gas_eff)
+                    * choice.reheat_sum_w
+                    if (is_heat_mode and hyd_ctx.is_precharge_buffer_step)
+                    else 0.0
+                )
+
+                for h_cand in horizons:
+                    if h_cand > rem_steps_int:
+                        continue
+                    off_target = float(h_cand - 1)
+                    slab_comp = 1.0 + 0.5 * c2_g * min(off_target, 4.0)
+                    if is_heat_mode:
+                        delta_req = np.clip(
+                            0.05 + off_target * np.maximum(-d_g, 0.0) * slab_comp / 0.60, 0.0, 0.60
+                        )
+                        lo_p = np.maximum(
+                            lo_for_water,
+                            np.minimum(hi_safe - cfg.pulse_band_guard_k, lo_for_water + delta_req),
+                        )
+                        hi_p = hi_safe
+                        if not bool(np.any(lo_p > lo_for_water + 0.02)):
+                            continue
+                    else:
+                        delta_req = np.clip(
+                            0.05 + off_target * np.maximum(d_g, 0.0) * slab_comp / 0.60, 0.0, 0.60
+                        )
+                        hi_p = np.minimum(
+                            hi_safe,
+                            np.maximum(lo_for_water + cfg.pulse_band_guard_k, hi_safe - delta_req),
+                        )
+                        lo_p = lo_for_water
+                        if not bool(np.any(hi_p < hi_safe - 0.02)):
+                            continue
+
+                    cand = _choose_ahu_plain(
+                        t_g,
+                        d_g,
+                        lo_p,
+                        hi_p,
+                        capacity,
+                        response,
+                        area_weights,
+                        outside,
+                        water_temp_k,
+                        lam_elec,
+                        lam_gas_eff,
+                        w_comf,
+                        cache,
+                        cfg,
+                    )
+                    if cand.run == 0 or cand.comfort_penalty > choice.comfort_penalty + 1.0e-5:
+                        if h_cand == horizons[0]:
+                            break
+                        continue
+                    # Do not let a cooling pulse inadvertently wake up reheat
+                    if is_cool_mode and cand.reheat_sum_w > 10.0:
+                        continue
+
+                    h_int = _discrete_coast_steps(cand.predicted)
+                    if h_int < 2:
+                        if h_cand == horizons[0]:
+                            break
+                        continue
+
+                    j_cand_energy = lam_elec * cand.elec_power_w + lam_gas_eff * cand.reheat_sum_w
+                    dt_pulse = (
+                        np.maximum(cand.predicted - choice.predicted, 0.0)
+                        if is_heat_mode
+                        else np.maximum(choice.predicted - cand.predicted, 0.0)
+                    )
+                    env_extra = lam_fuel * float(np.sum(ua_g * 0.5 * dt_pulse)) * float(h_int - 1)
+                    bonus = legacy_shift_bonus_base if h_int >= 2 else 0.0
+                    amortized = (j_cand_energy + env_extra - bonus) / float(h_int)
+                    if amortized < best_amortized:
+                        best_amortized = amortized
+                        best_pulse = cand
+                        best_h = h_int
+
+                if best_pulse is not None:
+                    prev_hg = choice.heat_guard_used
+                    prev_cg = choice.cool_guard_used
+                    choice = best_pulse
+                    choice.heat_guard_used = prev_hg
+                    choice.cool_guard_used = prev_cg
+                    choice.pulse_used = True
+                    choice.pulse_horizon = best_h
+                    if is_heat_mode and hyd_ctx.is_precharge_buffer_step:
                         choice.load_shift_used = True
 
     choice.required_water_k = _compute_required_water_k(

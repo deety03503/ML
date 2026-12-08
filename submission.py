@@ -1,4 +1,4 @@
-"""Kaggle Smart Buildings submission entry point using PhysARX-HS."""
+"""Kaggle Smart Buildings submission entry point using HS348-PhysARX."""
 
 from __future__ import annotations
 
@@ -20,15 +20,15 @@ except ImportError:
         sys.path.insert(0, _KAGGLE_DIR)
     from smart_buildings_inference_server import Policy, SmartBuildingsInferenceServer
 
-from smart_buildings.baselines.physarx_hs import PhysARXHSPolicy
+from smart_buildings.baselines.hs348_physarx import HS348PhysARXPolicy
 
 
 class SubmissionPolicy(Policy):
-    """Competition Policy wrapper delegating to PhysARX-HS."""
+    """Competition Policy wrapper delegating to HS348-PhysARX."""
 
     def __init__(self, building_meta_data: dict[str, Any], action_spec: Any) -> None:
         super().__init__(building_meta_data, action_spec)
-        self._controller = PhysARXHSPolicy(building_meta_data, action_spec)
+        self._controller = HS348PhysARXPolicy(building_meta_data, action_spec)
 
     def get_action(self, obs: np.ndarray) -> dict[str, np.ndarray]:
         return self._controller.get_action(obs)

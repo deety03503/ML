@@ -78,6 +78,8 @@ class PhysARXHSPolicy:
         self._last_valid_outside: np.ndarray | None = None
         self.last_action: dict[str, np.ndarray] | None = None
         self.heat_guard_activations = 0
+        self.cool_guard_activations = 0
+        self.pulse_activations = 0
         self.load_shift_activations = 0
         # Reusable per-step work arrays (mutated in-place, sliced/copied into history)
         self._continuous_buf = np.full(self.idx.n_continuous, -1.0, dtype=np.float32)
@@ -169,6 +171,10 @@ class PhysARXHSPolicy:
             )
             if choice.heat_guard_used:
                 self.heat_guard_activations += 1
+            if choice.cool_guard_used:
+                self.cool_guard_activations += 1
+            if choice.pulse_used:
+                self.pulse_activations += 1
             if choice.load_shift_used:
                 self.load_shift_activations += 1
             if choice.required_water_k > required_water_k:
@@ -207,6 +213,8 @@ class PhysARXHSPolicy:
             supply=supply,
             reheat=reheat,
             required_water_k=required_water_k,
+            lam_elec=lam_elec,
+            lam_gas=lam_gas,
             idx=idx,
             cfg=cfg,
         )
@@ -259,6 +267,8 @@ class PhysARXHSPolicy:
             "afternoon_locked_steps": self.sched_state.afternoon_locked_steps,
             "adaptive_margin_zone_steps": self.sched_state.adaptive_margin_zone_steps,
             "heat_guard_activations": self.heat_guard_activations,
+            "cool_guard_activations": self.cool_guard_activations,
+            "pulse_activations": self.pulse_activations,
             "load_shift_activations": self.load_shift_activations,
             "boiler_mode": self.hyd_state.boiler_mode,
             "energy_balance_detected": self.hyd_state.energy_balance_detected,
@@ -270,4 +280,7 @@ class PhysARXHSPolicy:
             "hot_storage_precharge_steps": self.hyd_state.precharge_steps,
             "hot_storage_opportunistic_charge_steps": self.hyd_state.opportunistic_charge_steps,
             "hot_storage_passive_coast_steps": self.hyd_state.passive_coast_steps,
+            "loop_adjusted_steps": self.hyd_state.loop_adjusted_steps,
+            "loop_estimated_gas_saved_wsteps": self.hyd_state.loop_estimated_gas_saved_wsteps,
+            "loop_pump_extra_wsteps": self.hyd_state.loop_pump_extra_wsteps,
         }
