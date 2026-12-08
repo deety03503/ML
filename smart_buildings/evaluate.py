@@ -45,6 +45,7 @@ from smart_buildings.baselines.pid import PIDPolicy
 # imported here.
 from smart_buildings.baselines.pg_aempc import PGAEMPCPolicy
 from smart_buildings.baselines.pg_rl_mpc import PGRLMPCPolicy
+from smart_buildings.baselines.physarx_hs import PhysARXHSPolicy
 from smart_buildings.baselines.physrom_biempc import PhysROMBiEMPCPolicy
 from smart_buildings.baselines.pid_plus import PIDWaterResetPolicy
 from smart_buildings.baselines.transfer_policy import TransferPolicy
@@ -95,6 +96,7 @@ POLICY_MAP: dict[str, type[Any]] = {
     "transfer": TransferPolicy,
     "pg_rl_mpc": PGRLMPCPolicy,
     "pg_aempc": PGAEMPCPolicy,
+    "physarx_hs": PhysARXHSPolicy,
     "physrom_biempc": PhysROMBiEMPCPolicy,
     # The baseline set.
     "bang_bang": BangBangPolicy,
