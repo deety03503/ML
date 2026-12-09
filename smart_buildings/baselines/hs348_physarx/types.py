@@ -1,11 +1,10 @@
-"""Physical constants, configuration, and state containers for HS348-PhysARX.
+"""Physical constants, streamlined configuration, and state containers for HS348-PhysARX v2.
 
 Foundation:
-    TightHotStorageReservePolicy (`hot_storage348_nov14`) from
-    `smart-buildings-hot-storage348-nov14-new.ipynb`.
-Enhancements:
-    Selected verified physics, geometry, dual-regime boiler ID, exact reward-aligned
-    objective, and pure-NumPy efficiency improvements from `physarx_hs`.
+    TightHotStorageReservePolicy (`hot_storage348_nov14`) enhanced with verified
+    pure-NumPy geometry, split dual-observer, 1-step schedule phase-alignment,
+    just-in-time (JIT) heating pre-start, ventilation-floor heating duty-cycling,
+    exact reward-aligned objective, and dual-regime boiler identification.
 """
 
 from __future__ import annotations
@@ -68,7 +67,6 @@ BOILER_UA_LOSS_WK = (2.0 * math.pi * 2.0) / (
 
 # Interior partition & door nominal conductances for floor-plan neighbor graph
 G_INT_WALL_FACE_WK = FACE_AREA_M2 / (0.20 / 0.525 + 0.20 / 53.2)  # ~1.559 W/K
-G_INT_DOUBLE_WALL_FACE_WK = FACE_AREA_M2 / (0.40 / 0.525 + 0.20 / 53.2)  # ~0.784 W/K
 G_INT_DOOR_FACE_WK = FACE_AREA_M2 * (53.2 / 0.40)  # 79.8 W/K
 
 # ---------------------------------------------------------------------------
@@ -120,121 +118,63 @@ _LEGACY_PARAM_ALIASES: dict[str, str] = {
     "comfort_margin": "comfort_margin_k",
     "standby_minimum": "standby_min_k",
     "standby_maximum": "standby_max_k",
-    "gas_cost_ratio": "fallback_gas_cost_ratio",
-    "comfort_cost": "fallback_comfort_cost",
     "hot_water_target": "hot_storage_high_k",
+    "transition_landing_buffer_k": "cool_landing_buffer_k",
 }
+_IGNORED_LEGACY_KEYS: frozenset[str] = frozenset(
+    {"model_residual_gain", "gas_cost_ratio", "comfort_cost"}
+)
 
 
 @dataclass(frozen=True)
 class HS348PhysARXConfig:
-    """Configuration for HS348-PhysARX with explicit ablation switches.
-
-    Defaults preserve the proven `hot_storage348_nov14` foundation while enabling
-    only verified physics/reward/geometry/dual-regime upgrades from `physarx_hs`.
-    Negative-EV heuristics (such as mechanical TOU pre-cooling for a ~3% tariff
-    discount and unconstrained pulse cycling) are disabled by default.
-    """
+    """Streamlined configuration for HS348-PhysARX v2 (pure NumPy, episode-local)."""
 
     # ------------------------------------------------------------------
     # Layer 1: Geometry & Neighbor Graph
     # ------------------------------------------------------------------
     enable_floor_plan_graph: bool = True
-    enable_double_wall_neighbors: bool = True
 
     # ------------------------------------------------------------------
     # Layer 2: Split Dual-Observer (Ref-RLS + Gated Storage-ARX-RLS)
     # ------------------------------------------------------------------
-    forgetting_factor: float = 0.997
+    forgetting_factor: float = 0.9
     disturbance_rate: float = 0.35
     response_scale: float = 0.75
     slow_tau_steps: float = 48.0
-    observation_delay: int = 1
     ref_cov_norm_cap: float = 15.0  # Prevents covariance windup on long idle stretches
-    ref_gain_min_ratio: float = 0.40  # Supports heavy_masonry (slow response)
-    ref_gain_max_ratio: float = 2.20  # Supports light curtain_wall (fast response)
-    ref_ua_upper_bound: float = 8.0  # Supports leaky curtain_wall (U ~ 2.1 W/m2K)
+    ref_gain_min_ratio: float = 0.50  # Proven hot-storage348 gain stability band
+    ref_gain_max_ratio: float = 1.75
+    ref_ua_upper_bound: float = 5.0
     arx_cov_norm_cap: float = 10.0
-    storage_error_ratio: float = 0.90
+    storage_error_ratio: float = 0.99
     min_gate_steps: int = 24
     initial_storage_retention: float = 0.70
     max_arx_response_ratio: float = 4.0
     gate_min_ratio: float = 0.35
     gate_max_ratio: float = 2.50
     gate_min_ref_error_k: float = 0.002
-    observer_blend: float = 1.0
 
     # ------------------------------------------------------------------
-    # Layer 3a: Online Causal Climate Adaptation (zero station/ID hardcoding)
+    # Layer 3: Phase-Aligned Schedule, Deep Standby & JIT Pre-Start
     # ------------------------------------------------------------------
-    enable_climate_adaptation: bool = True
-    climate_cold_ref_k: float = 273.15  # 0 C: onset of cold-climate adaptation
-    climate_cold_span_k: float = 30.0  # -30 C: full subarctic severity (s_cold = 1)
-    climate_hot_ref_k: float = 301.15  # 28 C: onset of hot-climate adaptation
-    climate_hot_span_k: float = 14.0  # 42 C: full desert heat severity (s_hot = 1)
-    climate_standby_min_cold_boost_k: float = 11.0  # 270 -> 281 K in -30 C subarctic
-    climate_standby_max_hot_drop_k: float = 2.5  # 307 -> 304.5 K in 42 C desert heat
-    climate_precond_heat_cold_boost_h: float = 1.5  # 5.0 -> 6.5 h in -30 C subarctic
-    climate_arctic_exp_cold_drop: float = 0.12  # 0.70 -> 0.58 more front-loaded
-    climate_guard_hours_boost: float = 1.0  # 2.0 -> 3.0 h in extreme cold/heat
-    climate_guard_limit_boost_k: float = 0.10  # 0.25 -> 0.35 K in extreme cold/heat
-    climate_eod_taper_cold_boost_k: float = 5.0  # 6.0 -> 11.0 K margin in subarctic
-    enable_extreme_heat_precond: bool = True
-    extreme_heat_zone_margin_k: float = 2.5  # > eco_high + 2.5 K (300.5 K) heat-soaked
-    precond_max_cool_hours: float = 2.0
-    extreme_heat_precond_flow_frac: float = 0.65  # Gentle low-fan^3 cooling ramp
-    enable_free_econ_flush: bool = True  # High-DTR zero-chiller morning flush ONLY
-    econ_flush_dtr_onset_k: float = 9.0
-    econ_flush_dtr_span_k: float = 7.0
-    econ_flush_min_s_dtr: float = 0.20
-    econ_flush_hot_afternoon_margin_k: float = 2.5  # daily_max > comfort_high + 2.5 K
-    econ_flush_start_hour: float = 8.0
-    econ_flush_end_hour: float = 12.0
-    econ_flush_max_depth_k: float = 0.75
-
-    # ------------------------------------------------------------------
-    # Layer 3b: Online Causal Building-Construction Adaptation (zero IDs)
-    # ------------------------------------------------------------------
-    enable_building_adaptation: bool = True
-    building_warmup_steps: int = 12
-    building_full_conf_steps: int = 144  # 12 hours to reach full confidence
-    building_slow_tau_min_steps: float = 20.0  # ~1.7h for ultra-light curtain_wall
-    building_slow_tau_max_steps: float = 84.0  # ~7.0h for heavy_masonry
-    building_slow_tau_heavy_boost: float = 0.65
-    building_slow_tau_light_drop: float = 0.50
-    building_standby_min_heavy_cold_boost_k: float = 2.5
-    building_standby_max_heavy_hot_drop_k: float = 1.0
-    building_standby_min_leaky_drop_k: float = 2.0
-    building_precond_heavy_boost: float = 0.15
-    building_precond_light_drop: float = 0.15
-    building_guard_limit_heavy_boost: float = 0.20
-    building_guard_limit_light_drop: float = 0.15
-    building_guard_hours_heavy_boost: float = 0.25
-    building_guard_hours_light_drop: float = 0.15
-    building_leaky_margin_boost_k: float = 0.02
-
-    # ------------------------------------------------------------------
-    # Layer 3c: Adaptive Band, Vacancy/Holiday FSM & Pre-Conditioning
-    # ------------------------------------------------------------------
-    comfort_margin_k: float = 0.08
-    stable_error_thresh_k: float = 0.01
+    comfort_margin_k: float = 0.05
+    stable_error_thresh_k: float = 0.025
     stable_margin_fraction: float = 0.50
+    morning_guard_margin_hours: float = 1.0 / 6.0  # Keep full 0.08 K on cold/hot slabs 05:55-06:05
+    heat_landing_buffer_k: float = 0.0  # 06:00 internal gain jump (+theta4) assists heating
+    cool_landing_buffer_k: float = 0.10  # Extra 05:50 cooling buffer against 06:00 internal gain jump
     error_reserve_base_k: float = 0.08
-    error_reserve_gain: float = 0.50
-    error_reserve_cap_k: float = 0.25
-    standby_min_k: float = 270.0  # Balances night heat savings vs cold-slab recoverability
-    standby_max_k: float = 307.0
-    recovery_steps: float = 1.0
+    error_reserve_gain: float = 0.25
+    error_reserve_cap_k: float = 0.15
+    standby_min_k: float = 262.0  # Deep weekend/night standby (zero unnecessary standby heating)
+    standby_max_k: float = 307.0  # Deep weekend/night standby (zero unnecessary standby cooling)
     precondition_hours: float = 1.0
-    use_step_aligned_smoothstep: bool = True
-    enable_smooth_cooling_prestart: bool = True
-    enable_arctic_precond: bool = True
-    arctic_zone_margin_k: float = 2.0
-    arctic_slab_margin_k: float = 3.0
-    precond_min_hours: float = 0.25
-    precond_max_heat_hours: float = 5.0
-    arctic_ramp_exponent: float = 0.70
-    arctic_safety_factor: float = 1.35
+    precond_max_heat_hours: float = 7.5  # Handles Monday recovery from 262 K in -37 C subarctic
+    arctic_slab_thresh_k: float = 282.0  # Only deep-cold slabs trigger multi-hour slab lead
+    jit_heat_ramp_exponent: float = 1.15  # Gentle back-loaded high-T_dis ramp for <=1h pre-start
+    arctic_ramp_exponent: float = 1.0  # Linear steady recovery for >1h frozen recovery
+    precond_heat_safety: float = 1.15
     enable_bayesian_holiday: bool = True
     holiday_prior: float = 0.04
     holiday_bayes_prob: float = 0.99
@@ -244,21 +184,19 @@ class HS348PhysARXConfig:
     clock_tolerance_hours: float = 1.0e-6
 
     # ------------------------------------------------------------------
-    # Layer 4: Air-Side Search, Exact Physics & Symmetric ARX Guards
+    # Layer 4: Air-Side Search, Exact Physics, ARX Guards & Heating Pulse
     # ------------------------------------------------------------------
-    use_exact_reward_weights: bool = True
-    gamma_persist: float = 12.5
+    gamma_persist: float = 10.0
     quad_tiebreak: float = 0.35
-    fallback_gas_cost_ratio: float = 0.30
-    fallback_comfort_cost: float = 65000.0
-    include_pump_power_in_air_obj: bool = True
-    sat_grid_step_k: float = 0.5
+    sat_grid_step_k: float = 1.0  # Stage 1 coarse SAT grid (refined to 0.1 K in Stage 2)
+    enable_sat_refinement: bool = True
+    sat_refine_step_k: float = 0.1
+    sat_refine_span_k: float = 0.5
+    recirc_refine_step: float = 0.02
+    recirc_refine_span: float = 0.08
     recirc_grid: tuple[float, ...] = (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6)
     warm_oa_recirc_grid: tuple[float, ...] = (0.0, 0.2, 0.4, 0.6)
-    enable_warm_oa_free_heat: bool = True
-    enable_pass2_return_air: bool = True
     pass2_spread_thresh_k: float = 0.20
-    enable_priority_flow_cap: bool = True
     ahu_max_flow_m3s: float = AHU_MAX_FLOW_M3S
     enable_heat_guard: bool = True
     enable_cool_guard: bool = True
@@ -270,9 +208,18 @@ class HS348PhysARXConfig:
     guard_max_prior_error_k: float = 0.05
     heat_guard_prev_reheat_w: float = 50.0
     cool_guard_prev_cond_wk: float = 10.0
-    enable_legacy_charge_shift: bool = True
-    charge_shift_band_guard_k: float = 0.50
-    charge_shift_improvement_tol: float = 0.90
+
+    # Ventilation-floor fixed-pressure heating duty-cycling (+ legacy precharge shift)
+    enable_heating_pulse: bool = True
+    heating_pulse_horizons: tuple[int, ...] = (2, 3)
+    heating_pulse_max_lift_k: float = 0.65
+    heating_pulse_min_oa_gap_k: float = 6.0
+    heating_pulse_max_coil_util: float = 0.50
+    heating_pulse_band_guard_k: float = 0.50
+    heating_pulse_improvement_tol: float = 0.85
+    heating_pulse_snapback: float = 0.45
+    heating_pulse_max_dp_ratio: float = 1.50
+    heating_pulse_max_dp_floor_bar: float = 2.0
     charge_shift_gas_efficiency: float = 0.80
 
     # ------------------------------------------------------------------
@@ -280,8 +227,8 @@ class HS348PhysARXConfig:
     # ------------------------------------------------------------------
     pump_safety_factor: float = 1.001
     pump_fallback_safety_factor: float = 1.05
-    hot_storage_low_k: float = 348.0  # Core hot-storage348 operating floor
-    hot_storage_high_k: float = 350.0  # Core hot-storage348 recharge ceiling
+    hot_storage_low_k: float = 348.0
+    hot_storage_high_k: float = 350.0
     hot_storage_high_tol_k: float = 0.05  # Float32-safe stop tolerance (349.95 K)
     release_command_k: float = WATER_TEMP_MIN_K
     active_reheat_thresh_w: float = 10.0
@@ -289,16 +236,16 @@ class HS348PhysARXConfig:
     enable_boiler_regime_id: bool = True
     legacy_hold_steps: int = 72 * 12
     legacy_min_heating_target_k: float = 320.0
-    legacy_coast_after_expiry: bool = True  # Preserves hot-storage348 ObservedWaterCoastPolicy
     coil_capacity_headroom: float = 0.95
     water_target_headroom_k: float = 2.0
     capacity_short_margin_k: float = 0.5
     eod_taper_hours: float = 0.75
     eod_taper_margin_k: float = 6.0
     eod_weekend_taper_hours: float = 1.50
+    eod_weekend_max_taper_hours: float = 3.00
     eod_weekend_taper_margin_k: float = 3.0
     legacy_release_gas_scale: float = 0.30
-    eb_weekday_taper_gas_scale: float = 0.95  # Tank retains ~96% energy overnight
+    eb_weekday_taper_gas_scale: float = 0.95
     eb_weekend_taper_gas_scale: float = 0.80
     enable_arctic_tank_prewarm: bool = True
     arctic_tank_prewarm_thresh_k: float = 345.0
@@ -317,13 +264,14 @@ class HS348PhysARXConfig:
         updates: dict[str, Any] = {}
         unknown: list[str] = []
         for raw_key, value in parameters.items():
-            key = _LEGACY_PARAM_ALIASES.get(str(raw_key), str(raw_key))
+            raw_str = str(raw_key)
+            key = _LEGACY_PARAM_ALIASES.get(raw_str, raw_str)
             if key in valid_fields:
                 updates[key] = value
-            elif raw_key == "model_residual_gain":
-                continue  # Unused legacy key present in hot-storage348 DEFAULTS
+            elif raw_str in _IGNORED_LEGACY_KEYS:
+                continue
             else:
-                unknown.append(str(raw_key))
+                unknown.append(raw_str)
         if unknown:
             raise ValueError(f"Unknown HS348PhysARXConfig parameters: {sorted(unknown)}")
         return dataclasses.replace(self, **updates) if updates else self
@@ -442,6 +390,8 @@ class AirSearchCache:
     base_setpoints_template: np.ndarray
     recirc_grid_arr: np.ndarray
     warm_oa_recirc_arr: np.ndarray
+    sat_refine_offsets: np.ndarray
+    recirc_refine_offsets: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -506,7 +456,7 @@ class ObserverState:
     ref_residual: np.ndarray
     ref_prefit_error: np.ndarray
 
-    # Model B: Storage-ARX 6-feature bounded RLS (used for gated 1-step obs & slab guards)
+    # Model B: Storage-ARX 6-feature bounded RLS (used for gated 1-step obs, guards & pulse)
     arx_theta: np.ndarray
     arx_cov: np.ndarray
     arx_prior: np.ndarray
@@ -533,91 +483,6 @@ class ObserverState:
 
 
 @dataclass
-class ClimateState:
-    """Episode-local rolling OAT statistics for causal online climate adaptation."""
-
-    initialized: bool = False
-    oat_ema_24h: float = 290.0
-    oat_ema_72h: float = 290.0
-    dtr_ema_k: float = 10.0
-    daily_max_ema_k: float = 295.0
-    daily_min_ema_k: float = 285.0
-    day_min_k: float = 450.0
-    day_max_k: float = 150.0
-    day_steps: int = 0
-    last_hour_int: int = -1
-    last_weekday: int = -1
-    last_hour_float: float = -1.0
-    # 24-hour hourly min/max ring buffer for fast day-1 diurnal tracking
-    hourly_min_ring: np.ndarray = field(default_factory=lambda: np.full(24, np.nan, dtype=np.float64))
-    hourly_max_ring: np.ndarray = field(default_factory=lambda: np.full(24, np.nan, dtype=np.float64))
-    frac_sat_inert: float = 0.0
-    frac_cooling: float = 0.0
-    frac_heating: float = 0.0
-    econ_flush_steps: int = 0
-    extreme_heat_precond_steps: int = 0
-
-
-@dataclass(slots=True, frozen=True)
-class ClimateProfile:
-    """Smooth continuous climate-adapted parameters for the current step."""
-
-    s_cold: float
-    s_hot: float
-    s_dtr: float
-    oat_ema_24h: float
-    dtr_est_k: float
-    daily_max_est_k: float
-    standby_min_k: float
-    standby_max_k: float
-    precond_max_heat_hours: float
-    precond_max_cool_hours: float
-    arctic_ramp_exponent: float
-    heat_guard_hours: float
-    cool_guard_hours: float
-    heat_guard_limit_k: float
-    cool_guard_limit_k: float
-    eod_taper_margin_k: float
-
-
-@dataclass
-class BuildingState:
-    """Episode-local static geometry & online RLS construction fingerprints."""
-
-    mean_area_m2: float
-    perimeter_ratio: float
-    mean_exposure_w_per_m2k: float
-    door_coupling_ratio: float
-    max_group_size: int
-    ext_zone_mask: np.ndarray
-    gain_ratio_ema: float = 1.0
-    u_ratio_ema: float = 1.0
-    arx_ret_ema: float = 0.70
-    confidence: float = 0.0
-
-
-@dataclass(slots=True, frozen=True)
-class BuildingProfile:
-    """Smooth continuous building-adapted parameters for the current step."""
-
-    s_heavy: float
-    s_light: float
-    s_leaky: float
-    s_tight: float
-    gain_ratio_ema: float
-    u_ratio_ema: float
-    confidence: float
-    slow_tau_steps: float
-    precond_safety_scale: float
-    econ_flush_scale: float
-    guard_limit_scale: float
-    guard_hours_scale: float
-    standby_min_shift_k: float
-    standby_max_shift_k: float
-    leaky_margin_boost_k: float
-
-
-@dataclass
 class ScheduleState:
     """Mutable state for Layer 3 Occupancy, Bayesian Holiday & Vacancy FSM."""
 
@@ -640,19 +505,19 @@ class ScheduleState:
 
 @dataclass(frozen=True)
 class BandDecision:
-    """Target temperature bands and schedule flags emitted by Layer 3."""
+    """Target temperature bands and execution-aligned schedule flags emitted by Layer 3."""
 
     low: np.ndarray
     high: np.ndarray
     control_occupied: bool
-    physical_schedule_mode: bool
+    exec_schedule_mode: bool  # True physical schedule mode at execution step (t + 5 min)
     in_precond: bool
     arctic_active: bool
     any_frozen: bool
     precond_heat_hours: float
-    elapsed_hours: float
+    elapsed_hours: float  # Execution-step elapsed hours since start_hour (0.0 at obs 05:55)
     rem_to_start_hours: float
-    rem_to_end_hours: float
+    rem_to_end_hours: float  # Execution-step remaining hours until end_hour (0.0 at obs 18:55)
     next_day_is_workday: bool
 
 
@@ -679,7 +544,8 @@ class AHUChoice:
     warm_oa_used: bool = False
     free_warm_used: bool = False
     flow_capped: bool = False
-    load_shift_used: bool = False
+    heating_pulse_used: bool = False
+    heating_pulse_horizon: int = 1
     guard_shortfall_reduced_k: float = 0.0
     guard_target_shift_k: float = 0.0
 
@@ -726,6 +592,7 @@ class HydronicState:
     prev_water_sp_k: float | None = None
     prev_water_obs_k: float | None = None
     prev_reheat_sum_w: float = 0.0
+    active_reheat_ema_w: float = 0.0
     prev_outside_mean_k: float = 290.0
     held_water_target: float | None = None
     last_valid_water_k: float | None = None

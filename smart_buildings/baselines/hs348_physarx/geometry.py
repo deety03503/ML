@@ -1,10 +1,8 @@
 """Layer 1: Fast pure-NumPy floor-plan geometry and inter-zone neighbor graph extractor.
 
-Upgrades `hot-storage348`'s slow Python BFS (`zone_map`-only) with `physarx_hs`'s
-vectorized scanline union-find, outer-wall border padding, edge/corner exterior UA,
-and physical inter-zone conductance graph `W_nbr` (single walls, open doors, and
-optional double-cell interior walls). Gracefully falls back when `floor_plan` or
-`zone_map` is unavailable or mismatched.
+Upgraded scanline union-find, outer-wall border padding, edge/corner exterior UA,
+and physical inter-zone conductance graph `W_nbr` (single walls and open doors).
+Gracefully falls back when `floor_plan` or `zone_map` is unavailable or mismatched.
 """
 
 from __future__ import annotations
@@ -18,7 +16,6 @@ from .types import (
     CV_AREA_M2,
     FACE_AREA_M2,
     G_INT_DOOR_FACE_WK,
-    G_INT_DOUBLE_WALL_FACE_WK,
     G_INT_WALL_FACE_WK,
     GeometryPriors,
     HS348PhysARXConfig,
@@ -281,7 +278,7 @@ def build_geometry_priors(
     else:
         ua_ext = np.maximum(0.5, n_edge * FACE_AREA_M2 * 1.30)
 
-    # 3. Physical inter-zone neighbor conductance matrix W_nbr (single wall, door, double wall)
+    # 3. Physical inter-zone neighbor conductance matrix W_nbr (single wall & open doors)
     w_nbr: np.ndarray | None = None
     has_neighbors = np.zeros(idx.V, dtype=bool)
     if fp is not None and idx.V > 1:
@@ -308,29 +305,6 @@ def build_geometry_priors(
             if bool(np.any(is_door)):
                 np.add.at(g_nbr, (za[is_door], zb[is_door]), G_INT_DOOR_FACE_WK)
                 np.add.at(g_nbr, (zb[is_door], za[is_door]), G_INT_DOOR_FACE_WK)
-
-        # Optional 2-cell thick double interior wall (rooms separated by 3 grid steps)
-        if cfg.enable_double_wall_neighbors:
-            if rows >= 4:
-                f_v, s_v = room_grid[:-3, :], room_grid[3:, :]
-                dbl_v = (
-                    (f_v >= 0) & (s_v >= 0) & (f_v != s_v)
-                    & (fp[1:-2, :] == 1) & (fp[2:-1, :] == 1)
-                )
-                if bool(np.any(dbl_v)):
-                    za, zb = f_v[dbl_v], s_v[dbl_v]
-                    np.add.at(g_nbr, (za, zb), G_INT_DOUBLE_WALL_FACE_WK)
-                    np.add.at(g_nbr, (zb, za), G_INT_DOUBLE_WALL_FACE_WK)
-            if cols >= 4:
-                f_h, s_h = room_grid[:, :-3], room_grid[:, 3:]
-                dbl_h = (
-                    (f_h >= 0) & (s_h >= 0) & (f_h != s_h)
-                    & (fp[:, 1:-2] == 1) & (fp[:, 2:-1] == 1)
-                )
-                if bool(np.any(dbl_h)):
-                    za, zb = f_h[dbl_h], s_h[dbl_h]
-                    np.add.at(g_nbr, (za, zb), G_INT_DOUBLE_WALL_FACE_WK)
-                    np.add.at(g_nbr, (zb, za), G_INT_DOUBLE_WALL_FACE_WK)
 
         np.fill_diagonal(g_nbr, 0.0)
         row_sums = np.sum(g_nbr, axis=1)

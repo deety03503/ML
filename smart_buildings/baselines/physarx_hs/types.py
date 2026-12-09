@@ -102,7 +102,7 @@ class PhysARXHSConfig:
     disturbance_rate: float = 0.35
     response_scale: float = 0.75
     slow_tau_steps: float = 48.0
-    storage_error_ratio: float = 0.90
+    storage_error_ratio: float = 0.99
     min_gate_steps: int = 24
     initial_storage_retention: float = 0.70
     max_arx_response_ratio: float = 4.0

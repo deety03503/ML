@@ -79,7 +79,6 @@ def init_observer_state(
     arx_upper = np.broadcast_to(_ARX_UPPER_BASE, (n, 6)).copy()
     arx_upper[:, 5] = cfg.max_arx_response_ratio * arx_prior
 
-    delay = max(0, int(cfg.observation_delay))
     return ObserverState(
         ref_theta=ref_theta,
         ref_cov=ref_cov,
@@ -101,7 +100,7 @@ def init_observer_state(
         storage_gate=np.zeros(n, dtype=bool),
         slow_temperature=None,
         previous_observed=None,
-        history=deque(maxlen=max(3, delay + 2)),
+        history=deque(maxlen=3),
     )
 
 
@@ -233,13 +232,13 @@ def learn_dual_observer(
     if state.slow_temperature is None:
         state.slow_temperature = observed.copy()
 
-    delay = max(0, int(cfg.observation_delay))
     old = state.previous_observed
     current_delta = np.zeros(idx.V, dtype=np.float64) if old is None else (observed - old)
 
-    if old is not None and len(state.history) > delay:
-        applied = state.history[-(delay + 1)]
-        previous = state.history[-(delay + 2)] if len(state.history) > delay + 1 else None
+    # Simulator carries 1-step observation delay: obs(t) reflects history[-2]
+    if old is not None and len(state.history) >= 2:
+        applied = state.history[-2]
+        previous = state.history[-3] if len(state.history) >= 3 else None
         power = (applied.conductance * (applied.supply - observed) + applied.reheat) * 1.0e-3
         applied_heat_term = applied.conductance * applied.supply + applied.reheat
         rate = float(cfg.disturbance_rate)
@@ -257,7 +256,16 @@ def learn_dual_observer(
         )
         ref_diff = observed - ref_pred_pre
         ref_err = np.where(np.isfinite(ref_diff), np.minimum(np.abs(ref_diff), 2.0), 2.0)
-        state.ref_prefit_error = 0.94 * state.ref_prefit_error + 0.06 * ref_err
+        # Preserve active-mode error memory overnight/weekends while capturing upward shocks
+        if applied.mode:
+            state.ref_prefit_error = 0.94 * state.ref_prefit_error + 0.06 * ref_err
+        else:
+            active_err_mask = (applied.conductance > 1.0e-6) | (ref_err > state.ref_prefit_error)
+            if bool(np.any(active_err_mask)):
+                updated_ref_err = 0.94 * state.ref_prefit_error + 0.06 * ref_err
+                state.ref_prefit_error = np.where(
+                    active_err_mask, updated_ref_err, state.ref_prefit_error
+                )
 
         x_ref = np.empty((idx.V, 6), dtype=np.float64)
         x_ref[:, :5] = ref_feat
@@ -430,10 +438,9 @@ def reconstruct_current_temperature(
     observed: np.ndarray,
     idx: IndexMaps,
     geom: GeometryPriors,
-    cfg: HS348PhysARXConfig,
 ) -> np.ndarray:
     """1-step Smith Predictor reconstructing T_hat(t) from delayed T_obs(t-1)."""
-    if int(cfg.observation_delay) != 1 or not state.history:
+    if not state.history:
         return observed.copy()
 
     last = state.history[-1]
@@ -444,8 +451,7 @@ def reconstruct_current_temperature(
     ) / (1.0 + ref_gain * last.conductance)
 
     gate = state.storage_gate
-    blend = float(np.clip(cfg.observer_blend, 0.0, 1.0))
-    if blend > 0.0 and state.arx_observed is not None and bool(np.any(gate)):
+    if state.arx_observed is not None and bool(np.any(gate)):
         prev = state.history[-2] if len(state.history) >= 2 else None
         if prev is not None:
             prev_g = prev.conductance[gate]
@@ -470,11 +476,7 @@ def reconstruct_current_temperature(
             state.arx_theta[gate],
             state.arx_residual[gate],
         )
-        if blend >= 1.0:
-            t_est[gate] = np.where(np.isfinite(t_arx), t_arx, t_est[gate])
-        else:
-            t_blend = t_est[gate] + blend * (t_arx - t_est[gate])
-            t_est[gate] = np.where(np.isfinite(t_arx), t_blend, t_est[gate])
+        t_est[gate] = np.where(np.isfinite(t_arx), t_arx, t_est[gate])
 
     t_est = np.where(np.isfinite(t_est), t_est, observed)
     return np.clip(t_est, observed - 8.0, observed + 8.0)
@@ -486,12 +488,10 @@ def advance_observer_after_action(
     temperature: np.ndarray,
     entry: HistoryEntry,
     cfg: HS348PhysARXConfig,
-    slow_tau_steps: float | None = None,
 ) -> None:
     """Append executed physical HVAC history and advance slow thermal mass & previous obs."""
     state.history.append(entry)
     if state.slow_temperature is None:
         state.slow_temperature = observed.copy()
-    tau = slow_tau_steps if slow_tau_steps is not None else cfg.slow_tau_steps
-    state.slow_temperature += (temperature - state.slow_temperature) / max(tau, 1.0)
+    state.slow_temperature += (temperature - state.slow_temperature) / max(cfg.slow_tau_steps, 1.0)
     state.previous_observed = observed.copy()

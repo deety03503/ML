@@ -1,8 +1,9 @@
-"""HS348-PhysARX policy orchestration.
+"""HS348-PhysARX v2 policy orchestration.
 
 Combines the proven `hot_storage348_nov14` foundation (`TightHotStorageReservePolicy`)
-with verified pure-NumPy physics, geometry, reward-alignment, schedule, and dual-regime
-boiler-identification improvements from `physarx_hs`.
+with verified pure-NumPy physics, geometry, 1-step schedule phase-alignment, just-in-time
+heating pre-start, ventilation-floor heating duty-cycling, reward-aligned search, and
+dual-regime boiler identification.
 """
 
 from __future__ import annotations
@@ -12,8 +13,6 @@ from typing import Any
 
 import numpy as np
 
-from .building import init_building_state, update_building_profile
-from .climate import init_climate_state, update_climate_profile
 from .geometry import build_geometry_priors
 from .mapping import (
     build_index_maps,
@@ -34,11 +33,9 @@ from .plant_hydronic import (
     prepare_hydronic_step,
     solve_hydronics_and_hot_storage,
 )
-from .schedule import compute_target_band, init_schedule_state
+from .schedule import compute_exec_schedule_mode, compute_target_band, init_schedule_state
 from .types import (
     WATER_TEMP_MIN_K,
-    BuildingState,
-    ClimateState,
     HistoryEntry,
     HS348PhysARXConfig,
     HydronicState,
@@ -48,7 +45,7 @@ from .types import (
 
 
 class HS348PhysARXPolicy:
-    """Adaptive physics-informed HVAC policy built on hot-storage348 + PhysARX upgrades.
+    """Adaptive physics-informed HVAC policy (HS348-PhysARX v2).
 
     Implements the official competition two-method API (100% pure NumPy, episode-local):
         policy = HS348PhysARXPolicy(building_meta_data, action_spec)
@@ -89,12 +86,8 @@ class HS348PhysARXPolicy:
         """Reset all episode-local adaptive state."""
         self.step_count = 0
         self.obs_state: ObserverState = init_observer_state(self.idx, self.geom, self.cfg)
-        self.climate_state: ClimateState = init_climate_state()
-        self.building_state: BuildingState = init_building_state(self.idx, self.geom)
         self.sched_state: ScheduleState = init_schedule_state(self.cfg)
         self.hyd_state: HydronicState = init_hydronic_state()
-        self._last_climate_profile = None
-        self._last_building_profile = None
         self._last_valid_outside: np.ndarray | None = None
         self.last_action: dict[str, np.ndarray] | None = None
         self.heat_guard_activations = 0
@@ -104,7 +97,8 @@ class HS348PhysARXPolicy:
         self.warm_oa_activations = 0
         self.free_warm_activations = 0
         self.flow_cap_activations = 0
-        self.load_shift_activations = 0
+        self.heating_pulse_activations = 0
+        self.heating_pulse_horizon_sum = 0
         # Reusable per-step work buffers
         self._continuous_buf = np.full(self.idx.n_continuous, -1.0, dtype=np.float32)
         self._discrete_buf = np.zeros(self.idx.n_discrete, dtype=np.int32)
@@ -132,31 +126,21 @@ class HS348PhysARXPolicy:
 
         # Layer 2a: Split dual-observer pre-fit learning & 1-step Smith Predictor
         learn_dual_observer(obs_state, dec.zone_temps_k, self.step_count, idx, self.geom, cfg)
-        temperature = reconstruct_current_temperature(
-            obs_state, dec.zone_temps_k, idx, self.geom, cfg
-        )
-        # Always use true physical comfort_now for free drift (internal gain invariance)
+        temperature = reconstruct_current_temperature(obs_state, dec.zone_temps_k, idx, self.geom)
+
+        # Layer 3a: Exact 1-step-ahead execution schedule mode & clock (for t + 5 min)
+        exec_mode, _, _, exec_hour_int, exec_weekday = compute_exec_schedule_mode(dec, idx, cfg)
+
+        # Predict 1-step free drift using execution-step physical schedule mode
         free_drift = compute_reference_free_drift(
-            obs_state, temperature, dec.outside_zone, dec.comfort_now, idx, self.geom
+            obs_state, temperature, dec.outside_zone, exec_mode, idx, self.geom
         )
 
-        # Layer 3a: Causal online climate-regime profile from OAT telemetry
-        climate = update_climate_profile(self.climate_state, dec, idx, cfg)
-        self._last_climate_profile = climate
-
-        # Layer 3b: Causal online building-construction profile from geometry + RLS
-        building = update_building_profile(
-            self.building_state, obs_state, climate, self.step_count, self.geom, cfg
-        )
-        self._last_building_profile = building
-
-        # Layer 3c: Adaptive comfort band, delay-safe Bayesian holiday FSM & pre-conditioning
+        # Layer 3b: Phase-aligned comfort band, Bayesian holiday FSM & JIT pre-start
         band = compute_target_band(
             self.sched_state,
-            self.climate_state,
-            climate,
-            building,
             dec,
+            exec_mode,
             temperature,
             free_drift,
             obs_state,
@@ -173,10 +157,10 @@ class HS348PhysARXPolicy:
             cfg=cfg,
         )
 
-        # Lookup exact TOU + carbon marginal energy weights [reward-regret / W]
-        wd_key = 1 if dec.weekday < 5 else 0
-        lam_elec = float(idx.energy_lambda_elec_table[wd_key, dec.hour_int])
-        lam_gas = float(idx.energy_lambda_gas_table[wd_key, dec.hour_int])
+        # Lookup exact TOU + carbon marginal energy weights for the execution step
+        wd_key = 1 if exec_weekday < 5 else 0
+        lam_elec = float(idx.energy_lambda_elec_table[wd_key, exec_hour_int])
+        lam_gas = float(idx.energy_lambda_gas_table[wd_key, exec_hour_int])
 
         # Prepare reusable work buffers
         continuous = self._continuous_buf
@@ -191,7 +175,7 @@ class HS348PhysARXPolicy:
         np.copyto(supply, dec.outside_zone)
         reheat.fill(0.0)
 
-        # Layer 4: Per-AHU operating-point optimization + symmetric ARX slab guards
+        # Layer 4: Per-AHU optimization + ARX slab guards + ventilation-floor heating pulse
         required_water_k = WATER_TEMP_MIN_K
         for a_i, group in enumerate(idx.groups):
             if group.size == 0:
@@ -209,8 +193,6 @@ class HS348PhysARXPolicy:
                 lam_elec=lam_elec,
                 lam_gas=lam_gas,
                 band=band,
-                climate=climate,
-                building=building,
                 hyd_ctx=hyd_ctx,
                 obs_state=obs_state,
                 idx=idx,
@@ -232,8 +214,9 @@ class HS348PhysARXPolicy:
                 self.free_warm_activations += 1
             if choice.flow_capped:
                 self.flow_cap_activations += 1
-            if choice.load_shift_used:
-                self.load_shift_activations += 1
+            if choice.heating_pulse_used:
+                self.heating_pulse_activations += 1
+                self.heating_pulse_horizon_sum += choice.heating_pulse_horizon
             if choice.required_water_k > required_water_k:
                 required_water_k = choice.required_water_k
 
@@ -265,7 +248,6 @@ class HS348PhysARXPolicy:
             step_count=self.step_count,
             dec=dec,
             band=band,
-            climate=climate,
             conductance=conductance,
             supply=supply,
             reheat=reheat,
@@ -295,7 +277,7 @@ class HS348PhysARXPolicy:
             supply=supply.copy(),
             reheat=hyd.actual_reheat,
             outside=dec.outside_zone.copy(),
-            mode=band.physical_schedule_mode,
+            mode=band.exec_schedule_mode,
             slow=slow_snapshot,
         )
         advance_observer_after_action(
@@ -304,7 +286,6 @@ class HS348PhysARXPolicy:
             temperature,
             entry,
             cfg,
-            slow_tau_steps=building.slow_tau_steps,
         )
         self.step_count += 1
 
@@ -345,43 +326,6 @@ class HS348PhysARXPolicy:
             "adaptive_margin_zone_steps": self.sched_state.adaptive_margin_zone_steps,
             "startup_shape_steps": self.sched_state.startup_shape_steps,
             "arctic_precond_steps": self.sched_state.arctic_precond_steps,
-            "extreme_heat_precond_steps": self.climate_state.extreme_heat_precond_steps,
-            "econ_flush_steps": self.climate_state.econ_flush_steps,
-            "climate_oat_ema_24h_k": self.climate_state.oat_ema_24h,
-            "climate_dtr_ema_k": self.climate_state.dtr_ema_k,
-            "climate_s_cold": self._last_climate_profile.s_cold
-            if self._last_climate_profile is not None
-            else 0.0,
-            "climate_s_hot": self._last_climate_profile.s_hot
-            if self._last_climate_profile is not None
-            else 0.0,
-            "climate_s_dtr": self._last_climate_profile.s_dtr
-            if self._last_climate_profile is not None
-            else 0.0,
-            "climate_standby_min_k": self._last_climate_profile.standby_min_k
-            if self._last_climate_profile is not None
-            else self.cfg.standby_min_k,
-            "climate_standby_max_k": self._last_climate_profile.standby_max_k
-            if self._last_climate_profile is not None
-            else self.cfg.standby_max_k,
-            "building_gain_ratio_ema": self.building_state.gain_ratio_ema,
-            "building_u_ratio_ema": self.building_state.u_ratio_ema,
-            "building_confidence": self.building_state.confidence,
-            "building_s_heavy": self._last_building_profile.s_heavy
-            if self._last_building_profile is not None
-            else 0.0,
-            "building_s_light": self._last_building_profile.s_light
-            if self._last_building_profile is not None
-            else 0.0,
-            "building_s_leaky": self._last_building_profile.s_leaky
-            if self._last_building_profile is not None
-            else 0.0,
-            "building_slow_tau_steps": self._last_building_profile.slow_tau_steps
-            if self._last_building_profile is not None
-            else self.cfg.slow_tau_steps,
-            "building_econ_flush_scale": self._last_building_profile.econ_flush_scale
-            if self._last_building_profile is not None
-            else 1.0,
             "heat_guard_activations": self.heat_guard_activations,
             "cool_guard_activations": self.cool_guard_activations,
             "guard_shortfall_reduced_k": self.guard_shortfall_reduced_k,
@@ -389,7 +333,9 @@ class HS348PhysARXPolicy:
             "warm_oa_activations": self.warm_oa_activations,
             "free_warm_activations": self.free_warm_activations,
             "flow_cap_activations": self.flow_cap_activations,
-            "load_shift_activations": self.load_shift_activations,
+            "heating_pulse_activations": self.heating_pulse_activations,
+            "heating_pulse_mean_horizon": self.heating_pulse_horizon_sum
+            / max(1, self.heating_pulse_activations),
             "boiler_mode": self.hyd_state.boiler_mode,
             "learned_dt_cool_k": self.hyd_state.learned_dt_cool_k,
             "learned_dt_heat_k": self.hyd_state.learned_dt_heat_k,

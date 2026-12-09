@@ -8,20 +8,22 @@ Foundation from `hot-storage348`:
   - 2-pass Newton-sensitivity ARX Cold-Slab Heat Guard (`0.25 K` cap, first 2 service hours).
   - Uncapped feasible coil duty estimator (`_compute_required_water_k`).
 
-Verified upgrades from `physarx_hs` (plus targeted fixes):
+Verified upgrades in HS348-PhysARX v2:
   - Exact TOU + carbon marginal energy weights `(lam_elec, lam_gas)` with scale-invariant
     `w_comf = gamma_persist * 0.6 / V`, two-piece `_s_exact_dev(v)`, and inline hydronic
-    pump power `p_pump` (toggleable back to legacy `0.30 / 65000` weights for ablation).
-  - Non-blowing cooling guard: leaves an overheating zone at `MIN_DAMPER` instead of
+    pump power `p_pump`.
+  - Non-blowing cooling guard: leaves overheating zones at `MIN_DAMPER` instead of
     blasting `2000 Pa` hot air when a candidate has `supply >= hi - 0.05`.
-  - Warm-OA free heating candidates `(0.0, 0.2, 0.4, 0.6)` with BOTH coil-assisted and
+  - Warm-OA free heating candidates `(0.0, 0.2, 0.4, 0.6)` with both coil-assisted and
     zero-reheat free-warming airflow variants when `outside > inside + 0.5`.
   - Pass 2 airflow-weighted return air mixing refinement when `ptp(T_g) > 0.20 K`.
   - Priority flow-cap water-filling (`sum(flow) <= ahu_max_flow_m3s`) + post-cap return-air
     recomputation so curtailed flows keep `predicted` and `history.supply` exact.
   - Zero-violation fast short-circuit returning OFF immediately when all zones float in band.
-  - Symmetric ARX Hot-Slab Cool Guard (`0.25 K` cap, zero unwanted reheat wake-up).
-  - Optional `legacy_follower`-only 2-step load shift right before a billed recharge step.
+  - Symmetric ARX Hot-Slab Cool Guard (`0.25 K` cap, zero unwanted reheat wake-up), active
+    starting from `obs(05:55)` (`exec 06:00`).
+  - Ventilation-floor heating duty-cycling (`heating_pulse.maybe_apply_heating_pulse`) for
+    part-load heating AHUs and `legacy_follower` precharge buffer steps.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ import math
 
 import numpy as np
 
+from .heating_pulse import maybe_apply_heating_pulse
 from .observer import storage_temperature_step
 from .types import (
     AIR_CAPACITY,
@@ -53,8 +56,6 @@ from .types import (
     AHUChoice,
     AirSearchCache,
     BandDecision,
-    BuildingProfile,
-    ClimateProfile,
     GeometryPriors,
     HS348PhysARXConfig,
     HydronicContext,
@@ -93,11 +94,29 @@ def build_air_search_cache(cfg: HS348PhysARXConfig) -> AirSearchCache:
     )
     valid_warm_rc = raw_warm_rc[(raw_warm_rc >= 0.0) & (raw_warm_rc < MAX_RECIRCULATION)]
 
+    sp_step = max(float(cfg.sat_refine_step_k), 0.02)
+    sp_span = max(float(cfg.sat_refine_span_k), 0.0)
+    if sp_span >= sp_step - 1.0e-9:
+        raw_sp_off = np.arange(-sp_span, sp_span + 1.0e-6, sp_step, dtype=np.float64)
+        sat_refine_offsets = raw_sp_off[np.abs(raw_sp_off) > 1.0e-6]
+    else:
+        sat_refine_offsets = np.empty(0, dtype=np.float64)
+
+    rc_step = max(float(cfg.recirc_refine_step), 0.005)
+    rc_span = max(float(cfg.recirc_refine_span), 0.0)
+    if rc_span >= rc_step - 1.0e-9:
+        raw_rc_off = np.arange(-rc_span, rc_span + 1.0e-6, rc_step, dtype=np.float64)
+        recirc_refine_offsets = raw_rc_off[np.abs(raw_rc_off) > 1.0e-6]
+    else:
+        recirc_refine_offsets = np.empty(0, dtype=np.float64)
+
     return AirSearchCache(
         sat_base_targets=sat_base,
         base_setpoints_template=base_sp,
         recirc_grid_arr=valid_rc,
         warm_oa_recirc_arr=valid_warm_rc,
+        sat_refine_offsets=sat_refine_offsets,
+        recirc_refine_offsets=recirc_refine_offsets,
     )
 
 
@@ -117,13 +136,8 @@ def _operating_points(
     hi_g: np.ndarray,
     outside: float,
     cache: AirSearchCache,
-    cfg: HS348PhysARXConfig,
 ) -> tuple[np.ndarray, np.ndarray, int, np.ndarray | None]:
-    """Generate (T_sp, recirc) candidates: 84 base + cool econ grid + warm-OA heating.
-
-    Returns:
-        (setpoint, recirc, warm_oa_start_idx, free_warm_indices_or_None)
-    """
+    """Generate (T_sp, recirc) candidates: 84 base + cool econ grid + warm-OA heating."""
     dyn_target = float(np.clip(float(np.min(hi_g)) - 1.5, SUPPLY_AIR_MIN_K, SUPPLY_AIR_MAX_K))
     n_base = cache.sat_base_targets.size
     n_sp = cache.base_setpoints_template.size
@@ -158,13 +172,7 @@ def _operating_points(
 
     warm_rc: np.ndarray | None = None
     warm_fw_rc: np.ndarray | None = None
-    if (
-        cfg.enable_warm_oa_free_heat
-        and finite_air
-        and has_heat
-        and (outside > inside + 0.5)
-        and cache.warm_oa_recirc_arr.size
-    ):
+    if finite_air and has_heat and (outside > inside + 0.5) and cache.warm_oa_recirc_arr.size:
         warm_rc = cache.warm_oa_recirc_arr
         mixed_w = np.minimum(warm_rc * inside + (1.0 - warm_rc) * outside, SUPPLY_AIR_MAX_K)
         min_lo = float(np.min(lo_g))
@@ -305,65 +313,44 @@ def _apply_priority_flow_cap(
                 excess -= cut
         new_sum = float(np.sum(f_out[c_idx]))
         if new_sum > max_ahu_flow + 1.0e-9:
-            # Mirrors simulator_flexible_floor_plan.py proportional ratio cap
             f_out[c_idx] *= max_ahu_flow / new_sum
 
     return d_out, f_out, over_idx
 
 
-def _choose_ahu_plain(
+def _evaluate_candidates(
+    setpoint: np.ndarray,
+    recirc: np.ndarray,
+    warm_start: int,
+    fw_indices: np.ndarray | None,
     t_g: np.ndarray,
-    d_g: np.ndarray,
+    t_free: np.ndarray,
     lo_g: np.ndarray,
     hi_g: np.ndarray,
-    capacity: np.ndarray,
-    response: np.ndarray,
-    area_weights: np.ndarray,
+    inside_init: float,
     outside: float,
+    has_cool: bool,
+    has_heat: bool,
+    cool_need: np.ndarray,
+    heat_need: np.ndarray,
+    heating_flow_base: np.ndarray,
+    capacity: np.ndarray,
+    inv_capacity: np.ndarray,
+    response: np.ndarray,
+    inv_resp_kw: np.ndarray,
     water_temp_k: float,
     lam_elec: float,
     lam_gas_eff: float,
     w_comf: float,
     max_ahu_flow: float,
-    cache: AirSearchCache,
+    do_pass2: bool,
     cfg: HS348PhysARXConfig,
-) -> AHUChoice:
-    """Evaluate all (T_sp, recirc) candidates against the configured objective."""
+) -> tuple[AHUChoice, float, float]:
+    """Vectorized evaluation of a candidate (setpoint, recirc) batch.
+
+    Returns (best_on_choice, best_on_objective, best_mixed_temp_k).
+    """
     n_g = t_g.size
-    t_free = t_g + d_g
-    inside_init = float(np.dot(area_weights, t_g))
-
-    # Zero-violation fast short-circuit: when every zone floats in [lo_g, hi_g],
-    # off_objective == 0 is strictly better than any ON candidate (P_fan > 0).
-    off_below = np.maximum(lo_g - t_free, 0.0)
-    off_above = np.maximum(t_free - hi_g, 0.0)
-    has_heat = float(np.max(off_below)) > 0.0
-    has_cool = float(np.max(off_above)) > 0.0
-    if not has_heat and not has_cool:
-        mixed_off = MAX_RECIRCULATION * inside_init + (1.0 - MAX_RECIRCULATION) * outside
-        return AHUChoice(
-            run=0,
-            pressure=0.0,
-            setpoint=SUPPLY_AIR_MAX_K,
-            recirc=MAX_RECIRCULATION,
-            damper=np.full(n_g, MIN_DAMPER, dtype=np.float64),
-            conductance=np.zeros(n_g, dtype=np.float64),
-            supply=np.full(n_g, mixed_off, dtype=np.float64),
-            reheat=np.zeros(n_g, dtype=np.float64),
-            required_water_k=WATER_TEMP_MIN_K,
-            reheat_sum_w=0.0,
-            predicted=t_free.copy(),
-        )
-
-    setpoint, recirc, warm_start, fw_indices = _operating_points(
-        inside_init, has_heat, lo_g, hi_g, outside, cache, cfg
-    )
-
-    inv_resp_kw = 1000.0 / response
-    inv_capacity = 1.0 / capacity
-    cool_need = off_above * inv_resp_kw
-    heat_need = off_below * inv_resp_kw
-    heating_flow_base = (heat_need * _INV_AIR_CAPACITY) / np.maximum(MAX_DISCHARGE_K - lo_g, 0.5)
 
     # Pass 1: Area-weighted return air mixing
     mixed = recirc * inside_init + (1.0 - recirc) * outside
@@ -384,7 +371,7 @@ def _choose_ahu_plain(
     )
 
     # Pass 2: Airflow-weighted return air mixing refinement (matches simulator exactly)
-    if cfg.enable_pass2_return_air and float(np.ptp(t_g)) > cfg.pass2_spread_thresh_k:
+    if do_pass2:
         flow_sum = np.sum(flow, axis=1)
         inside_2 = (flow @ t_g) / np.maximum(flow_sum, 1.0e-12)
         mixed_2 = recirc * inside_2 + (1.0 - recirc) * outside
@@ -409,20 +396,18 @@ def _choose_ahu_plain(
 
     # Priority flow-cap water-filling enforcing sum(flow) <= max_ahu_flow
     capped_mask = np.zeros(setpoint.size, dtype=bool)
-    if cfg.enable_priority_flow_cap:
-        dampers, flow, over_idx = _apply_priority_flow_cap(
-            dampers, flow, v_max_cand, lo_g, hi_g, t_free, max_ahu_flow
-        )
-        if over_idx.size:
-            capped_mask[over_idx] = True
-            # Keep return-air temperature & coil water gap exact after curtailment
-            curt_sum = np.maximum(np.sum(flow[over_idx], axis=1), 1.0e-12)
-            inside_curt = (flow[over_idx] @ t_g) / curt_sum
-            mixed = mixed.copy()
-            supply = supply.copy()
-            mixed[over_idx] = recirc[over_idx] * inside_curt + (1.0 - recirc[over_idx]) * outside
-            supply[over_idx] = np.minimum(mixed[over_idx], setpoint[over_idx])
-            max_water_heat = WATER_VALVE_CAP_MAX * np.maximum(water_temp_k - supply[:, None], 0.0)
+    dampers, flow, over_idx = _apply_priority_flow_cap(
+        dampers, flow, v_max_cand, lo_g, hi_g, t_free, max_ahu_flow
+    )
+    if over_idx.size:
+        capped_mask[over_idx] = True
+        curt_sum = np.maximum(np.sum(flow[over_idx], axis=1), 1.0e-12)
+        inside_curt = (flow[over_idx] @ t_g) / curt_sum
+        mixed = mixed.copy()
+        supply = supply.copy()
+        mixed[over_idx] = recirc[over_idx] * inside_curt + (1.0 - recirc[over_idx]) * outside
+        supply[over_idx] = np.minimum(mixed[over_idx], setpoint[over_idx])
+        max_water_heat = WATER_VALVE_CAP_MAX * np.maximum(water_temp_k - supply[:, None], 0.0)
 
     # Conductance, reheat coil duty, and implicit 1-step zone temperature forecast
     sa = supply[:, None]
@@ -452,12 +437,11 @@ def _choose_ahu_plain(
     violation = np.maximum(lo_g[None, :] - predicted, 0.0) + np.maximum(
         predicted - hi_g[None, :], 0.0
     )
-    off_violation = off_below + off_above
 
     total_flow = np.sum(flow, axis=1)
     p_fan = total_flow * pressure * (2.0 - recirc) * _INV_FAN_EFF
     p_chill = total_flow * AIR_CAPACITY * np.maximum(mixed - supply, 0.0) * _INV_COOLING_COP
-    if any_reheat and cfg.include_pump_power_in_air_obj:
+    if any_reheat:
         v_w = (reheat * _INV_CAP_WATER) / np.maximum(water_temp_k - sa, 1.0)
         dp_est = np.clip((np.max(v_w, axis=1) * _INV_KV_MAX) ** 2, 0.0, HWS_MAX_DP_BAR)
         p_pump = PUMP_PA_OVER_EFF * np.sum(v_w, axis=1) * dp_est
@@ -467,50 +451,16 @@ def _choose_ahu_plain(
 
     q_gas = np.sum(reheat, axis=1) if any_reheat else np.zeros(setpoint.size, dtype=np.float64)
 
-    if cfg.use_exact_reward_weights:
-        thermal_penalty = np.sum(
-            _s_exact_dev(violation) + cfg.quad_tiebreak * (violation * violation),
-            axis=1,
-        )
-        off_penalty = float(
-            np.sum(
-                _s_exact_dev(off_violation)
-                + cfg.quad_tiebreak * (off_violation * off_violation)
-            )
-        )
-        objective = lam_elec * elec_power + lam_gas_eff * q_gas + w_comf * thermal_penalty
-        off_objective = w_comf * off_penalty
-    else:
-        # Exact hot-storage348 fallback objective for direct A/B ablation
-        thermal_penalty = np.sum(violation + 2.0 * (violation * violation), axis=1)
-        off_penalty = float(np.sum(off_violation + 2.0 * (off_violation * off_violation)))
-        objective = (
-            elec_power
-            + cfg.fallback_gas_cost_ratio * q_gas
-            + cfg.fallback_comfort_cost * thermal_penalty
-        )
-        off_objective = cfg.fallback_comfort_cost * off_penalty
+    thermal_penalty = np.sum(
+        _s_exact_dev(violation) + cfg.quad_tiebreak * (violation * violation),
+        axis=1,
+    )
+    objective = lam_elec * elec_power + lam_gas_eff * q_gas + w_comf * thermal_penalty
 
     best = int(np.argmin(objective))
-    if off_objective <= float(objective[best]):
-        return AHUChoice(
-            run=0,
-            pressure=0.0,
-            setpoint=SUPPLY_AIR_MAX_K,
-            recirc=MAX_RECIRCULATION,
-            damper=np.full(n_g, MIN_DAMPER, dtype=np.float64),
-            conductance=np.zeros(n_g, dtype=np.float64),
-            supply=np.full(n_g, float(mixed[best]), dtype=np.float64),
-            reheat=np.zeros(n_g, dtype=np.float64),
-            required_water_k=WATER_TEMP_MIN_K,
-            reheat_sum_w=0.0,
-            predicted=t_free.copy(),
-            comfort_penalty=off_penalty,
-        )
-
     best_reheat = reheat[best].copy() if any_reheat else np.zeros(n_g, dtype=np.float64)
     is_fw = bool(fw_indices is not None and fw_indices.size and best >= int(fw_indices[0]))
-    return AHUChoice(
+    choice = AHUChoice(
         run=1,
         pressure=float(pressure[best]),
         setpoint=float(setpoint[best]),
@@ -529,6 +479,205 @@ def _choose_ahu_plain(
         free_warm_used=is_fw,
         flow_capped=bool(capped_mask[best]),
     )
+    return choice, float(objective[best]), float(mixed[best])
+
+
+def _build_fine_candidates(
+    best_sp: float,
+    best_rc: float,
+    inside: float,
+    outside: float,
+    best_is_fw: bool,
+    cache: AirSearchCache,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None] | None:
+    """Build Stage 2 local refinement grid (0.1 K SAT & 0.02 recirc) around Stage 1 winner."""
+    sp_off = cache.sat_refine_offsets
+    rc_off = cache.recirc_refine_offsets
+    if sp_off.size == 0 and rc_off.size == 0:
+        return None
+
+    cool_econ = math.isfinite(inside) and math.isfinite(outside) and (outside < inside - 0.5)
+    sp_cand = np.clip(best_sp + sp_off, SUPPLY_AIR_MIN_K, SUPPLY_AIR_MAX_K)
+    rc_cand = np.clip(best_rc + rc_off, 0.0, MAX_RECIRCULATION)
+
+    n_sp = sp_cand.size
+    n_econ = n_sp if cool_econ else 0
+    n_rc = rc_cand.size
+    n_tot = n_sp + n_econ + n_rc
+    if n_tot == 0:
+        return None
+
+    sp_fine = np.empty(n_tot, dtype=np.float64)
+    rc_fine = np.empty(n_tot, dtype=np.float64)
+    pos = 0
+    if n_sp:
+        sp_fine[pos : pos + n_sp] = sp_cand
+        rc_fine[pos : pos + n_sp] = best_rc
+        pos += n_sp
+    if n_econ:
+        inv_span = 1.0 / max(inside - outside, 1.0e-6)
+        sp_fine[pos : pos + n_econ] = sp_cand
+        rc_fine[pos : pos + n_econ] = np.clip((sp_cand - outside) * inv_span, 0.0, MAX_RECIRCULATION)
+        pos += n_econ
+    fw_indices: np.ndarray | None = None
+    if n_rc:
+        sp_fine[pos : pos + n_rc] = best_sp
+        rc_fine[pos : pos + n_rc] = rc_cand
+        if best_is_fw:
+            fw_indices = np.arange(pos, pos + n_rc, dtype=np.int32)
+
+    return sp_fine, rc_fine, fw_indices
+
+
+def _choose_ahu_plain(
+    t_g: np.ndarray,
+    d_g: np.ndarray,
+    lo_g: np.ndarray,
+    hi_g: np.ndarray,
+    capacity: np.ndarray,
+    response: np.ndarray,
+    area_weights: np.ndarray,
+    outside: float,
+    water_temp_k: float,
+    lam_elec: float,
+    lam_gas_eff: float,
+    w_comf: float,
+    max_ahu_flow: float,
+    cache: AirSearchCache,
+    cfg: HS348PhysARXConfig,
+) -> AHUChoice:
+    """Two-stage (coarse 1.0 K -> fine 0.1 K) operating-point search."""
+    n_g = t_g.size
+    t_free = t_g + d_g
+    inside_init = float(np.dot(area_weights, t_g))
+
+    # Zero-violation fast short-circuit: OFF == 0 strictly beats any ON candidate
+    off_below = np.maximum(lo_g - t_free, 0.0)
+    off_above = np.maximum(t_free - hi_g, 0.0)
+    has_heat = float(np.max(off_below)) > 0.0
+    has_cool = float(np.max(off_above)) > 0.0
+    if not has_heat and not has_cool:
+        mixed_off = MAX_RECIRCULATION * inside_init + (1.0 - MAX_RECIRCULATION) * outside
+        return AHUChoice(
+            run=0,
+            pressure=0.0,
+            setpoint=SUPPLY_AIR_MAX_K,
+            recirc=MAX_RECIRCULATION,
+            damper=np.full(n_g, MIN_DAMPER, dtype=np.float64),
+            conductance=np.zeros(n_g, dtype=np.float64),
+            supply=np.full(n_g, mixed_off, dtype=np.float64),
+            reheat=np.zeros(n_g, dtype=np.float64),
+            required_water_k=WATER_TEMP_MIN_K,
+            reheat_sum_w=0.0,
+            predicted=t_free.copy(),
+        )
+
+    setpoint, recirc, warm_start, fw_indices = _operating_points(
+        inside_init, has_heat, lo_g, hi_g, outside, cache
+    )
+
+    inv_resp_kw = 1000.0 / response
+    inv_capacity = 1.0 / capacity
+    cool_need = off_above * inv_resp_kw
+    heat_need = off_below * inv_resp_kw
+    heating_flow_base = (heat_need * _INV_AIR_CAPACITY) / np.maximum(MAX_DISCHARGE_K - lo_g, 0.5)
+    do_pass2 = float(np.ptp(t_g)) > cfg.pass2_spread_thresh_k
+
+    # Stage 1: Coarse grid (1.0 K SAT + economizer + warm-OA candidates)
+    choice, best_obj, best_mixed = _evaluate_candidates(
+        setpoint,
+        recirc,
+        warm_start,
+        fw_indices,
+        t_g,
+        t_free,
+        lo_g,
+        hi_g,
+        inside_init,
+        outside,
+        has_cool,
+        has_heat,
+        cool_need,
+        heat_need,
+        heating_flow_base,
+        capacity,
+        inv_capacity,
+        response,
+        inv_resp_kw,
+        water_temp_k,
+        lam_elec,
+        lam_gas_eff,
+        w_comf,
+        max_ahu_flow,
+        do_pass2,
+        cfg,
+    )
+
+    # Stage 2: Fine local refinement (0.1 K SAT & 0.02 recirc) around Stage 1 winner
+    if cfg.enable_sat_refinement:
+        fine = _build_fine_candidates(
+            choice.setpoint, choice.recirc, inside_init, outside, choice.free_warm_used, cache
+        )
+        if fine is not None:
+            sp_fine, rc_fine, fw_fine = fine
+            warm_flag = 0 if choice.warm_oa_used else sp_fine.size
+            cand_fine, fine_obj, fine_mixed = _evaluate_candidates(
+                sp_fine,
+                rc_fine,
+                warm_flag,
+                fw_fine,
+                t_g,
+                t_free,
+                lo_g,
+                hi_g,
+                inside_init,
+                outside,
+                has_cool,
+                has_heat,
+                cool_need,
+                heat_need,
+                heating_flow_base,
+                capacity,
+                inv_capacity,
+                response,
+                inv_resp_kw,
+                water_temp_k,
+                lam_elec,
+                lam_gas_eff,
+                w_comf,
+                max_ahu_flow,
+                do_pass2,
+                cfg,
+            )
+            if fine_obj < best_obj - 1.0e-12:
+                choice = cand_fine
+                best_obj = fine_obj
+                best_mixed = fine_mixed
+
+    off_violation = off_below + off_above
+    off_penalty = float(
+        np.sum(
+            _s_exact_dev(off_violation)
+            + cfg.quad_tiebreak * (off_violation * off_violation)
+        )
+    )
+    if w_comf * off_penalty <= best_obj:
+        return AHUChoice(
+            run=0,
+            pressure=0.0,
+            setpoint=SUPPLY_AIR_MAX_K,
+            recirc=MAX_RECIRCULATION,
+            damper=np.full(n_g, MIN_DAMPER, dtype=np.float64),
+            conductance=np.zeros(n_g, dtype=np.float64),
+            supply=np.full(n_g, best_mixed, dtype=np.float64),
+            reheat=np.zeros(n_g, dtype=np.float64),
+            required_water_k=WATER_TEMP_MIN_K,
+            reheat_sum_w=0.0,
+            predicted=t_free.copy(),
+            comfort_penalty=off_penalty,
+        )
+
+    return choice
 
 
 def _target_increment(
@@ -584,114 +733,6 @@ def _compute_required_water_k(
     return float(np.clip(float(np.max(targets)), WATER_TEMP_MIN_K, WATER_TEMP_MAX_K))
 
 
-def _apply_legacy_charge_shift(
-    choice: AHUChoice,
-    t_g: np.ndarray,
-    d_g: np.ndarray,
-    lo_safe: np.ndarray,
-    hi_safe: np.ndarray,
-    capacity: np.ndarray,
-    response: np.ndarray,
-    theta_1_g: np.ndarray,
-    theta_2_g: np.ndarray,
-    area_weights: np.ndarray,
-    outside: float,
-    water_temp_k: float,
-    lam_elec: float,
-    lam_gas: float,
-    lam_gas_eff: float,
-    w_comf: float,
-    max_ahu_flow: float,
-    rem_to_end_hours: float,
-    cache: AirSearchCache,
-    cfg: HS348PhysARXConfig,
-) -> AHUChoice:
-    """Optional 2-step pre-heat on the final legacy_follower release step before recharge."""
-    t_free_g = t_g + d_g
-    if choice.reheat_sum_w <= cfg.active_reheat_thresh_w or bool(np.any(t_free_g > hi_safe)):
-        return choice
-    cold_drift = d_g < -0.002
-    warm_drift = d_g > 0.002
-    rem_steps_int = max(1, int(math.floor(rem_to_end_hours * 12.0)))
-    if not bool(np.any(cold_drift)) or rem_steps_int < 2:
-        return choice
-
-    c2_g = 0.2 * theta_2_g
-    ua_g = (theta_1_g * 0.05) * (1000.0 / response)
-
-    def _coast_steps(t_pred: np.ndarray) -> int:
-        m_lo_all = t_pred - lo_safe
-        if bool(np.any(m_lo_all < 0.04)):
-            return 1
-        h_eff = float(rem_steps_int)
-        # 0.60x fast air-to-wall snap-back discount on sudden 5-min air jumps
-        m_lo = 0.60 * np.maximum(m_lo_all, 0.0)
-        slab_lo = c2_g * np.maximum(t_pred - t_g, 0.0)
-        eff_lo = np.maximum(-d_g + slab_lo, 0.008)
-        h_eff = min(h_eff, float(np.min(1.0 + m_lo[cold_drift] / eff_lo[cold_drift])))
-        if bool(np.any(warm_drift)):
-            m_hi = 0.60 * np.maximum(hi_safe - t_pred, 0.0)
-            slab_hi = c2_g * np.maximum(t_g - t_pred, 0.0)
-            eff_hi = np.maximum(d_g + slab_hi, 0.008)
-            h_eff = min(h_eff, float(np.min(1.0 + m_hi[warm_drift] / eff_hi[warm_drift])))
-        return min(max(1, int(math.floor(h_eff))), rem_steps_int)
-
-    h_base = _coast_steps(choice.predicted)
-    j_base = lam_elec * choice.elec_power_w + lam_gas_eff * choice.reheat_sum_w
-    base_amort = j_base / float(h_base)
-
-    slab_comp = 1.0 + 0.5 * c2_g
-    delta_req = np.clip(0.05 + np.maximum(-d_g, 0.0) * slab_comp / 0.60, 0.0, 0.60)
-    lo_p = np.maximum(
-        lo_safe,
-        np.minimum(hi_safe - cfg.charge_shift_band_guard_k, lo_safe + delta_req),
-    )
-    if not bool(np.any(lo_p > lo_safe + 0.02)):
-        return choice
-
-    cand = _choose_ahu_plain(
-        t_g,
-        d_g,
-        lo_p,
-        hi_safe,
-        capacity,
-        response,
-        area_weights,
-        outside,
-        water_temp_k,
-        lam_elec,
-        lam_gas_eff,
-        w_comf,
-        max_ahu_flow,
-        cache,
-        cfg,
-    )
-    if cand.run == 0 or cand.comfort_penalty > choice.comfort_penalty + 1.0e-5:
-        return choice
-
-    h_int = _coast_steps(cand.predicted)
-    if h_int < 2:
-        return choice
-
-    j_cand = lam_elec * cand.elec_power_w + lam_gas_eff * cand.reheat_sum_w
-    dt_pulse = np.maximum(cand.predicted - choice.predicted, 0.0)
-    env_extra = lam_gas_eff * float(np.sum(ua_g * 0.5 * dt_pulse)) * float(h_int - 1)
-    bonus = (
-        cfg.charge_shift_gas_efficiency
-        * max(0.0, lam_gas - lam_gas_eff)
-        * choice.reheat_sum_w
-    )
-    amort = (j_cand + env_extra - bonus) / float(h_int)
-    if amort < cfg.charge_shift_improvement_tol * base_amort:
-        cand.heat_guard_used = choice.heat_guard_used
-        cand.cool_guard_used = choice.cool_guard_used
-        cand.guard_shortfall_reduced_k = choice.guard_shortfall_reduced_k
-        cand.guard_target_shift_k = choice.guard_target_shift_k
-        cand.load_shift_used = True
-        return cand
-    return choice
-
-
 def choose_ahu_action(
     ahu_index: int,
     group: np.ndarray,
@@ -705,8 +746,6 @@ def choose_ahu_action(
     lam_elec: float,
     lam_gas: float,
     band: BandDecision,
-    climate: ClimateProfile,
-    building: BuildingProfile,
     hyd_ctx: HydronicContext,
     obs_state: ObserverState,
     idx: IndexMaps,
@@ -714,7 +753,7 @@ def choose_ahu_action(
     cfg: HS348PhysARXConfig,
     cache: AirSearchCache,
 ) -> AHUChoice:
-    """Select optimal AHU operating point with symmetric ARX guards and water sizing."""
+    """Select optimal AHU operating point with symmetric ARX guards and heating pulse."""
     if group.size == 0:
         empty = np.empty(0, dtype=np.float64)
         return AHUChoice(
@@ -765,13 +804,10 @@ def choose_ahu_action(
     lo_for_water = lo_g
     hi_safe = hi_g
 
-    # Symmetric ARX Slab Guards (climate- and building-adapted morning window & cap)
-    heat_guard_h = climate.heat_guard_hours * building.guard_hours_scale
-    cool_guard_h = climate.cool_guard_hours * building.guard_hours_scale
-    max_guard_h = max(heat_guard_h, cool_guard_h)
+    # Symmetric ARX Slab Guards (active during first 2.0h of execution, including obs 05:55)
     if (
         band.control_occupied
-        and 0.0 <= band.elapsed_hours < max_guard_h
+        and 0.0 <= band.elapsed_hours < cfg.guard_first_service_hours
         and len(obs_state.history) > 0
         and obs_state.arx_observed is not None
         and cfg.guard_refinement_passes > 0
@@ -781,13 +817,10 @@ def choose_ahu_action(
         prev_reheat_g = last_entry.reheat[group]
         prev_cond_g = last_entry.conductance[group]
         prev_sup_g = last_entry.supply[group]
+        exec_mode = band.exec_schedule_mode
 
-        # 1. Cold-Slab Heat Guard (hot-storage348 SmallRefinedForecastHeatPolicy + cold/mass boost)
-        if (
-            cfg.enable_heat_guard
-            and band.elapsed_hours < heat_guard_h
-            and bool(np.any(prev_reheat_g > cfg.heat_guard_prev_reheat_w))
-        ):
+        # 1. Cold-Slab Heat Guard
+        if cfg.enable_heat_guard and bool(np.any(prev_reheat_g > cfg.heat_guard_prev_reheat_w)):
             arx_err_g = obs_state.arx_prefit_error[group]
             qualified = (
                 obs_state.storage_gate[group]
@@ -799,7 +832,6 @@ def choose_ahu_action(
                 prev_delta_g = t_g - obs_state.arx_observed[group]
                 arx_theta_g = obs_state.arx_theta[group]
                 arx_res_g = obs_state.arx_residual[group]
-                phys_mode = band.physical_schedule_mode
                 pred0 = storage_temperature_step(
                     t_g,
                     prev_delta_g,
@@ -810,7 +842,7 @@ def choose_ahu_action(
                     choice.supply,
                     choice.reheat,
                     outside,
-                    phys_mode,
+                    exec_mode,
                     arx_theta_g,
                     arx_res_g,
                 )
@@ -830,7 +862,7 @@ def choose_ahu_action(
                     arx_resp_g = arx_theta_g[:, 5] / np.maximum(
                         1.0 + arx_theta_g[:, 1] * 0.05, 0.1
                     )
-                    limit_k = min(0.45, float(climate.heat_guard_limit_k * building.guard_limit_scale))
+                    limit_k = float(cfg.heat_guard_limit_k)
 
                     for _ in range(cfg.guard_refinement_passes):
                         gap = np.maximum(lo_g - best_pred, 0.0)
@@ -876,7 +908,7 @@ def choose_ahu_action(
                             candidate.supply,
                             candidate.reheat,
                             outside,
-                            phys_mode,
+                            exec_mode,
                             arx_theta_g,
                             arx_res_g,
                         )
@@ -902,7 +934,6 @@ def choose_ahu_action(
         # 2. Symmetric Hot-Slab Cool Guard (mutually exclusive; never wakes reheat)
         elif (
             cfg.enable_cool_guard
-            and band.elapsed_hours < cool_guard_h
             and choice.reheat_sum_w <= cfg.active_reheat_thresh_w
             and bool(np.any((prev_cond_g > cfg.cool_guard_prev_cond_wk) & (prev_sup_g < t_g - 0.5)))
         ):
@@ -918,7 +949,6 @@ def choose_ahu_action(
                 prev_delta_g = t_g - obs_state.arx_observed[group]
                 arx_theta_g = obs_state.arx_theta[group]
                 arx_res_g = obs_state.arx_residual[group]
-                phys_mode = band.physical_schedule_mode
                 pred0 = storage_temperature_step(
                     t_g,
                     prev_delta_g,
@@ -929,7 +959,7 @@ def choose_ahu_action(
                     choice.supply,
                     choice.reheat,
                     outside,
-                    phys_mode,
+                    exec_mode,
                     arx_theta_g,
                     arx_res_g,
                 )
@@ -949,7 +979,7 @@ def choose_ahu_action(
                     arx_resp_g = arx_theta_g[:, 5] / np.maximum(
                         1.0 + arx_theta_g[:, 1] * 0.05, 0.1
                     )
-                    limit_k = min(0.45, float(climate.cool_guard_limit_k * building.guard_limit_scale))
+                    limit_k = float(cfg.cool_guard_limit_k)
 
                     for _ in range(cfg.guard_refinement_passes):
                         gap = np.maximum(best_pred - hi_g, 0.0)
@@ -998,7 +1028,7 @@ def choose_ahu_action(
                             candidate.supply,
                             candidate.reheat,
                             outside,
-                            phys_mode,
+                            exec_mode,
                             arx_theta_g,
                             arx_res_g,
                         )
@@ -1021,38 +1051,26 @@ def choose_ahu_action(
                             hi_g,
                         )
 
-    # Optional legacy_follower charge-step load shift (strictly inert on energy_balance)
-    if (
-        cfg.enable_legacy_charge_shift
-        and hyd_ctx.boiler_mode == "legacy_follower"
-        and hyd_ctx.is_precharge_buffer_step
-        and not hyd_ctx.is_charge_step_if_heating
-        and band.control_occupied
-        and band.rem_to_end_hours > 0.25
-        and choice.comfort_penalty <= 0.02
-    ):
-        choice = _apply_legacy_charge_shift(
-            choice=choice,
-            t_g=t_g,
-            d_g=d_g,
-            lo_safe=lo_for_water,
-            hi_safe=hi_safe,
-            capacity=capacity,
-            response=response,
-            theta_1_g=obs_state.ref_theta[group, 1],
-            theta_2_g=obs_state.ref_theta[group, 2],
-            area_weights=area_weights,
-            outside=outside,
-            water_temp_k=water_temp_k,
-            lam_elec=lam_elec,
-            lam_gas=lam_gas,
-            lam_gas_eff=lam_gas_eff,
-            w_comf=w_comf,
-            max_ahu_flow=max_ahu_flow,
-            rem_to_end_hours=band.rem_to_end_hours,
-            cache=cache,
-            cfg=cfg,
-        )
+    # Fixed-pressure ventilation-floor heating duty-cycling (+ legacy precharge shift)
+    choice = maybe_apply_heating_pulse(
+        choice=choice,
+        group=group,
+        t_g=t_g,
+        d_g=d_g,
+        lo_safe=lo_for_water,
+        hi_safe=hi_safe,
+        response=response,
+        area_weights=area_weights,
+        outside=outside,
+        water_temp_k=water_temp_k,
+        lam_elec=lam_elec,
+        lam_gas=lam_gas,
+        lam_gas_eff=lam_gas_eff,
+        band=band,
+        hyd_ctx=hyd_ctx,
+        obs_state=obs_state,
+        cfg=cfg,
+    )
 
     choice.required_water_k = _compute_required_water_k(
         t_g, d_g, lo_for_water, capacity, response, choice, cfg

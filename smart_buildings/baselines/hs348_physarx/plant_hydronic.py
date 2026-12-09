@@ -53,7 +53,6 @@ from .types import (
     WATER_VALVE_CAP_MAX,
     WATER_VALVE_CAPACITY,
     BandDecision,
-    ClimateProfile,
     DecodedObs,
     HS348PhysARXConfig,
     HydronicContext,
@@ -205,6 +204,34 @@ def _update_boiler_mode_and_rates(
             state.dt_heat_samples += 1
 
 
+def _compute_eb_taper_hours(
+    state: HydronicState,
+    band: BandDecision,
+    water_obs_k: float,
+    req_k: float,
+    cfg: HS348PhysARXConfig,
+) -> float:
+    """Compute energy_balance EOD taper window [hours].
+
+    On weekdays, keeps fixed `eod_taper_hours` (tank retains ~96% heat overnight).
+    On Friday afternoons (`not next_day_is_workday`), dynamically extends taper up to
+    `eod_weekend_max_taper_hours` when stored tank energy above `req_k + margin` can
+    sustain the estimated remaining heating load before the 60-hour weekend.
+    """
+    if band.next_day_is_workday:
+        return cfg.eod_taper_hours
+    base_h = cfg.eod_weekend_taper_hours
+    max_h = max(base_h, cfg.eod_weekend_max_taper_hours)
+    headroom_k = max(0.0, water_obs_k - (req_k + cfg.eod_weekend_taper_margin_k))
+    if headroom_k <= 0.5:
+        return base_h
+    k_tank = float(np.clip(state.learned_k_tank_wk, 4000.0, 120_000.0))
+    load_est_w = max(state.active_reheat_ema_w, state.prev_reheat_sum_w, 500.0)
+    loss_w = BOILER_UA_LOSS_WK * max(0.0, water_obs_k - state.prev_outside_mean_k)
+    coast_h = 0.85 * (k_tank * headroom_k / max(load_est_w + loss_w, 500.0)) / 12.0
+    return float(np.clip(max(base_h, coast_h), base_h, max_h))
+
+
 def prepare_hydronic_step(
     state: HydronicState,
     step_count: int,
@@ -241,7 +268,9 @@ def prepare_hydronic_step(
 
     mode = state.boiler_mode
     if mode in ("energy_balance", "instantaneous"):
-        taper_h = cfg.eod_taper_hours if band.next_day_is_workday else cfg.eod_weekend_taper_hours
+        taper_h = _compute_eb_taper_hours(
+            state, band, water_obs_k, WATER_TEMP_MIN_K + 8.0, cfg
+        )
         in_taper = (
             mode == "energy_balance"
             and dec.water_valid
@@ -332,7 +361,7 @@ def _legacy_reserve_target(
         return value
 
     state.held_water_target = None
-    if cfg.legacy_coast_after_expiry and state.ever_heated:
+    if state.ever_heated:
         state.legacy_hold_coast_steps += 1
         return float(np.clip(water_obs_k, WATER_TEMP_MIN_K, WATER_TEMP_MAX_K))
     return WATER_TEMP_MIN_K
@@ -344,7 +373,6 @@ def solve_hydronics_and_hot_storage(
     step_count: int,
     dec: DecodedObs,
     band: BandDecision,
-    climate: ClimateProfile,
     conductance: np.ndarray,
     supply: np.ndarray,
     reheat: np.ndarray,
@@ -513,11 +541,9 @@ def solve_hydronics_and_hot_storage(
         if mode in ("energy_balance", "instantaneous"):
             # True energy-balance tank (or instantaneous ASHP): hold 350 K continuously for
             # minimum pump power & full coil capacity; taper before night/weekend on tanks.
-            taper_h = (
-                cfg.eod_taper_hours if band.next_day_is_workday else cfg.eod_weekend_taper_hours
-            )
+            taper_h = _compute_eb_taper_hours(state, band, water_obs_k, req_k, cfg)
             taper_margin = (
-                climate.eod_taper_margin_k
+                cfg.eod_taper_margin_k
                 if band.next_day_is_workday
                 else cfg.eod_weekend_taper_margin_k
             )
@@ -738,7 +764,13 @@ def solve_hydronics_and_hot_storage(
 
     state.prev_water_sp_k = water_sp_k
     state.prev_water_obs_k = water_obs_k if hyd_ctx.water_valid else None
-    state.prev_reheat_sum_w = float(np.sum(actual_reheat))
+    actual_reheat_sum = float(np.sum(actual_reheat))
+    state.prev_reheat_sum_w = actual_reheat_sum
+    if actual_reheat_sum > cfg.active_reheat_thresh_w:
+        if state.active_reheat_ema_w <= 0.0:
+            state.active_reheat_ema_w = actual_reheat_sum
+        else:
+            state.active_reheat_ema_w = 0.85 * state.active_reheat_ema_w + 0.15 * actual_reheat_sum
     state.prev_outside_mean_k = oat_mean
 
     return HydronicDecision(
