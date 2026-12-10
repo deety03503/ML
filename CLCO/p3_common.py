@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -10,14 +11,15 @@ import numpy as np
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-BASELINE_ROOT = PROJECT_ROOT / "baseline"
+REPOSITORY_ROOT = PROJECT_ROOT.parent
+SMART_BUILDINGS_ROOT = REPOSITORY_ROOT / "smart_buildings"
 DEFAULT_NOTEBOOK = PROJECT_ROOT / "ml-clco-t.ipynb"
 
 
 def load_policy_namespace(notebook_path: Path | str = DEFAULT_NOTEBOOK) -> dict[str, Any]:
     notebook_path = Path(notebook_path)
-    if str(BASELINE_ROOT) not in sys.path:
-        sys.path.insert(0, str(BASELINE_ROOT))
+    if str(REPOSITORY_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPOSITORY_ROOT))
     with notebook_path.open("r", encoding="utf-8") as handle:
         notebook = json.load(handle)
 
@@ -66,6 +68,108 @@ def validate_action(action: dict[str, np.ndarray], action_spec) -> tuple[np.ndar
     return continuous, discrete
 
 
+def _load_hybrid_environment(config_path: Path):
+    import gin
+    from smart_buildings.smart_control.environment import hybrid_action_environment
+    from smart_buildings.smart_control.reward import electricity_energy_cost  # noqa: F401
+    from smart_buildings.smart_control.reward import natural_gas_energy_cost  # noqa: F401
+    from smart_buildings.smart_control.reward import setpoint_energy_carbon_regret  # noqa: F401
+    from smart_buildings.smart_control.simulator import air_handler  # noqa: F401
+    from smart_buildings.smart_control.simulator import boiler  # noqa: F401
+    from smart_buildings.smart_control.simulator import building  # noqa: F401
+    from smart_buildings.smart_control.simulator import hot_water_system  # noqa: F401
+    from smart_buildings.smart_control.simulator import hvac_floorplan_based  # noqa: F401
+    from smart_buildings.smart_control.simulator import pump  # noqa: F401
+    from smart_buildings.smart_control.simulator import randomized_arrival_departure_occupancy  # noqa: F401
+    from smart_buildings.smart_control.simulator import setpoint_schedule  # noqa: F401
+    from smart_buildings.smart_control.simulator import simulator_building  # noqa: F401
+    from smart_buildings.smart_control.simulator import simulator_flexible_floor_plan  # noqa: F401
+    from smart_buildings.smart_control.simulator import stochastic_convection_simulator  # noqa: F401
+    from smart_buildings.smart_control.simulator import weather_controller  # noqa: F401
+    from smart_buildings.smart_control.utils import bounded_action_normalizer  # noqa: F401
+    from smart_buildings.smart_control.utils import environment_utils  # noqa: F401
+    from smart_buildings.smart_control.utils import observation_normalizer  # noqa: F401
+
+    previous_cwd = Path.cwd()
+    try:
+        os.chdir(REPOSITORY_ROOT)
+        gin.clear_config()
+        with gin.unlock_config():
+            gin.parse_config_file(str(config_path))
+        return hybrid_action_environment.HybridActionEnvironment()
+    finally:
+        os.chdir(previous_cwd)
+
+
+def _create_building_meta_data(env, output_dir: Path) -> dict[str, Any]:
+    action_spec = env.action_spec()
+    continuous_indices: dict[str, list[int]] = {
+        "temp_indices": [],
+        "pressure_indices": [],
+        "water_indices": [],
+        "recirculation_indices": [],
+    }
+    zone_action_indices: dict[str, dict[str, int]] = {}
+    continuous_index = 0
+    for device, action_name in env._device_action_tuples:
+        if "run_command" in action_name:
+            continue
+        if "supply_air_temperature" in action_name:
+            continuous_indices["temp_indices"].append(continuous_index)
+        elif "supply_water_temperature_setpoint" in action_name:
+            continuous_indices["water_indices"].append(continuous_index)
+        elif action_name in {
+            "supply_air_damper_percentage_command",
+            "reheat_valve_percentage_command",
+        }:
+            zone_action_indices.setdefault(device, {})[action_name] = continuous_index
+        elif "recirculation" in action_name:
+            continuous_indices["recirculation_indices"].append(continuous_index)
+        elif "pressure" in action_name:
+            continuous_indices["pressure_indices"].append(continuous_index)
+        else:
+            continuous_indices["pressure_indices"].append(continuous_index)
+        continuous_index += 1
+
+    ahu_zone_assignments = {
+        ahu.device_id(): list(rooms)
+        for ahu, rooms in env.building.simulator._hvac.air_handler.ahu_zones_map.items()
+    }
+    zone_map_path = output_dir / "zone_map.npy"
+    if not zone_map_path.exists():
+        raise FileNotFoundError(zone_map_path)
+    schedule = env.building.simulator._hvac.schedule
+    return {
+        "n_discrete_action": int(action_spec["discrete_action"].shape[0]),
+        "n_continuous_action": int(action_spec["continuous_action"].shape[0]),
+        **continuous_indices,
+        "zone_action_indices": zone_action_indices,
+        "observation_field_names": list(env.field_names),
+        "zone_map": np.load(zone_map_path),
+        "ahu_zone_assignments": ahu_zone_assignments,
+        "morning_start_hour": schedule.morning_start_hour,
+        "evening_start_hour": schedule.evening_start_hour,
+        "comfort_temp_window": schedule.comfort_temp_window,
+        "observation_normalization_metadata": {
+            key: {
+                "sample_mean": value.sample_mean,
+                "sample_variance": value.sample_variance,
+                "sample_std": float(np.sqrt(value.sample_variance)),
+            }
+            for key, value in env.observation_normalizer._normalization_constants.items()
+        },
+        "action_normalization_metadata": {
+            str(name): {
+                "min_native_value": float(normalizer.min_native_value),
+                "max_native_value": float(normalizer.max_native_value),
+                "min_normalized_value": float(normalizer.min_normalized_value),
+                "max_normalized_value": float(normalizer.max_normalized_value),
+            }
+            for name, normalizer in env.action_normalizers.items()
+        },
+    }
+
+
 def run_scenario(
     config_path: Path | str,
     namespace: dict[str, Any],
@@ -78,18 +182,13 @@ def run_scenario(
     collect_timings: bool = False,
     policy_instance: Any | None = None,
 ) -> dict[str, Any]:
-    from smart_buildings.evaluate import (
-        create_building_meta_data,
-        load_hybrid_environment,
-    )
-
     config_path = Path(config_path)
     namespace["P3_ENABLE_ONLINE_ID"] = bool(online_id)
     namespace["P3_ENABLE_PRIMAL_DUAL"] = bool(primal_dual)
-    env = load_hybrid_environment(config_path)
+    env = _load_hybrid_environment(config_path)
     env.metrics_path = None
     env._occupancy_normalization_constant = 125.0
-    meta = create_building_meta_data(env, config_path.parent)
+    meta = _create_building_meta_data(env, config_path.parent)
     action_spec = env.action_spec()
     policy = policy_instance or namespace["clco_lean"](meta, action_spec)
     if policy_instance is not None:
@@ -152,7 +251,16 @@ def scenario_config_paths(scenarios_json: Path | str, project_root: Path = PROJE
     for entry in entries:
         candidate = Path(entry["config"] if isinstance(entry, dict) else entry)
         if not candidate.is_absolute():
-            candidate = project_root / candidate
+            candidate_from_project = project_root / candidate
+            candidate_from_repository = REPOSITORY_ROOT / candidate
+            if candidate_from_project.exists():
+                candidate = candidate_from_project
+            elif candidate_from_repository.exists():
+                candidate = candidate_from_repository
+            elif candidate.parts[:2] == ("baseline", "smart_buildings"):
+                candidate = REPOSITORY_ROOT.joinpath(*candidate.parts[1:])
+            else:
+                candidate = candidate_from_project
         if not candidate.exists():
             raise FileNotFoundError(candidate)
         paths.append(candidate)

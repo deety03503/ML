@@ -1,12 +1,12 @@
 {
   "scenarios": [
-    {"config": "baseline/smart_buildings/training_scenarios/building_train_1/atlanta_2/config.gin"},
-    {"config": "baseline/smart_buildings/training_scenarios/building_train_1/fairbanks_1/config.gin"},
-    {"config": "baseline/smart_buildings/training_scenarios/building_train_4/denver_2/config.gin"},
-    {"config": "baseline/smart_buildings/training_scenarios/building_train_4/phoenix_8/config.gin"},
-    {"config": "baseline/smart_buildings/training_scenarios/building_train_5/fairbanks_5/config.gin"},
-    {"config": "baseline/smart_buildings/training_scenarios/building_train_5/singapore_4/config.gin"},
-    {"config": "baseline/smart_buildings/training_scenarios/building_train_7/atlanta_8/config.gin"},
-    {"config": "baseline/smart_buildings/training_scenarios/building_0500/minneapolis_1/config.gin"}
+    {"config": "smart_buildings/training_scenarios/building_train_1/atlanta_2/config.gin"},
+    {"config": "smart_buildings/training_scenarios/building_train_1/fairbanks_1/config.gin"},
+    {"config": "smart_buildings/training_scenarios/building_train_4/denver_2/config.gin"},
+    {"config": "smart_buildings/training_scenarios/building_train_4/phoenix_8/config.gin"},
+    {"config": "smart_buildings/training_scenarios/building_train_5/fairbanks_5/config.gin"},
+    {"config": "smart_buildings/training_scenarios/building_train_5/singapore_4/config.gin"},
+    {"config": "smart_buildings/training_scenarios/building_train_7/atlanta_8/config.gin"},
+    {"config": "smart_buildings/training_scenarios/building_train_7/singapore_6/config.gin"}
   ]
 }
