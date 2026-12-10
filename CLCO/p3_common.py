@@ -244,6 +244,8 @@ def run_scenario(
 
 def scenario_config_paths(scenarios_json: Path | str, project_root: Path = PROJECT_ROOT) -> list[Path]:
     scenarios_json = Path(scenarios_json)
+    if not scenarios_json.is_absolute():
+        scenarios_json = project_root / scenarios_json
     with scenarios_json.open("r", encoding="utf-8") as handle:
         data = json.load(handle)
     entries = data.get("scenarios", data) if isinstance(data, dict) else data
