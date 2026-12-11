@@ -22,6 +22,7 @@ import numpy as np
 
 from p3_common import (
     PROJECT_ROOT,
+    REPOSITORY_ROOT,
     load_policy_namespace,
     prior_from_json,
     run_scenario,
@@ -183,7 +184,11 @@ def _repeat_determinism_check(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Evaluate Phase 3 on leave-2-buildings-out held-out scenarios")
-    parser.add_argument("--scenarios-root", type=Path, default=PROJECT_ROOT / "baseline/smart_buildings/training_scenarios")
+    parser.add_argument(
+        "--scenarios-root",
+        type=Path,
+        default=REPOSITORY_ROOT / "smart_buildings" / "training_scenarios",
+    )
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--modes", nargs="+", choices=MODES, default=list(MODES))
