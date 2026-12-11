@@ -245,7 +245,18 @@ def run_scenario(
 def scenario_config_paths(scenarios_json: Path | str, project_root: Path = PROJECT_ROOT) -> list[Path]:
     scenarios_json = Path(scenarios_json)
     if not scenarios_json.is_absolute():
-        scenarios_json = project_root / scenarios_json
+        candidates = (
+            scenarios_json,
+            project_root / scenarios_json,
+            REPOSITORY_ROOT / scenarios_json,
+        )
+        scenarios_json = next(
+            (path for path in candidates if path.is_file()),
+            candidates[0],
+        )
+    if not scenarios_json.is_file():
+        raise FileNotFoundError(scenarios_json)
+
     with scenarios_json.open("r", encoding="utf-8") as handle:
         data = json.load(handle)
     entries = data.get("scenarios", data) if isinstance(data, dict) else data
@@ -253,17 +264,16 @@ def scenario_config_paths(scenarios_json: Path | str, project_root: Path = PROJE
     for entry in entries:
         candidate = Path(entry["config"] if isinstance(entry, dict) else entry)
         if not candidate.is_absolute():
-            candidate_from_project = project_root / candidate
-            candidate_from_repository = REPOSITORY_ROOT / candidate
-            if candidate_from_project.exists():
-                candidate = candidate_from_project
-            elif candidate_from_repository.exists():
-                candidate = candidate_from_repository
-            elif candidate.parts[:2] == ("baseline", "smart_buildings"):
-                candidate = REPOSITORY_ROOT.joinpath(*candidate.parts[1:])
-            else:
-                candidate = candidate_from_project
-        if not candidate.exists():
+            candidates = (
+                candidate,
+                project_root / candidate,
+                REPOSITORY_ROOT / candidate,
+            )
+            resolved = next((path for path in candidates if path.is_file()), None)
+            if resolved is None and candidate.parts[:2] == ("baseline", "smart_buildings"):
+                resolved = REPOSITORY_ROOT.joinpath(*candidate.parts[1:])
+            candidate = resolved if resolved is not None else candidates[0]
+        if not candidate.is_file():
             raise FileNotFoundError(candidate)
-        paths.append(candidate)
+        paths.append(candidate.resolve())
     return paths
