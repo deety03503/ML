@@ -2,6 +2,7 @@
 *.tar.gz
 *.png
 *.md
+!/tree.md
 *.nbi
 *.nbc
 */results/*

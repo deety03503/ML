@@ -47,29 +47,13 @@ def _set_single_thread_env() -> None:
 
 
 def _load_env_and_meta(scenario_path: str) -> tuple[Any, dict[str, Any]] | None:
-    """Try loading a reusable simulator env via standard competition helpers."""
     try:
-        import p3_common as _p3c
-        for fn_name in ("load_scenario_env", "make_scenario_env", "build_scenario_env"):
-            fn = getattr(_p3c, fn_name, None)
-            if callable(fn):
-                env = fn(scenario_path)
-                from smart_buildings.evaluate import create_building_meta_data
-                if hasattr(env, "metrics_path"):
-                    env.metrics_path = None
-                env.reset()
-                meta = create_building_meta_data(env, output_dir=None)
-                return env, meta
-    except Exception:
-        pass
-
-    try:
-        from smart_buildings.evaluate import create_building_meta_data, load_scenario_env
-        env = load_scenario_env(scenario_path)
-        if hasattr(env, "metrics_path"):
-            env.metrics_path = None
-        env.reset()
-        meta = create_building_meta_data(env, output_dir=None)
+        from p3_common import _create_building_meta_data, _load_hybrid_environment
+        cfg_path = Path(scenario_path)
+        env = _load_hybrid_environment(cfg_path)
+        env.metrics_path = None
+        env._occupancy_normalization_constant = 125.0
+        meta = _create_building_meta_data(env, cfg_path.parent)
         return env, meta
     except Exception:
         return None
@@ -80,16 +64,19 @@ def _run_cached_episode(
     policy: Any,
     prior: dict[str, np.ndarray],
     num_steps: int,
+    namespace: dict[str, Any],
     online_id: bool = True,
     primal_dual: bool = True,
 ) -> float:
+    namespace["P3_ENABLE_ONLINE_ID"] = bool(online_id)
+    namespace["P3_ENABLE_PRIMAL_DUAL"] = bool(primal_dual)
     obs_out = env.reset()
     obs = obs_out[0] if isinstance(obs_out, tuple) else obs_out
 
     policy._p3_prior_override = prior
     policy.reset()
 
-    action_spec = env.action_space
+    action_spec = env.action_spec()
     c_lo, c_hi = action_spec["continuous_action"].low, action_spec["continuous_action"].high
     d_lo, d_hi = action_spec["discrete_action"].low, action_spec["discrete_action"].high
 
@@ -134,9 +121,9 @@ def _verify_env_reuse(scenario_path: str, namespace: dict[str, Any], check_steps
         )
         ref_loss = -float(np.mean(ref["rewards"]))
 
-        policy = namespace["clco_lean"](meta, env.action_space)
-        loss1 = _run_cached_episode(env, policy, prior, check_steps)
-        loss2 = _run_cached_episode(env, policy, prior, check_steps)
+        policy = namespace["clco_lean"](meta, env.action_spec())
+        loss1 = _run_cached_episode(env, policy, prior, check_steps, namespace)
+        loss2 = _run_cached_episode(env, policy, prior, check_steps, namespace)
         ok = (abs(loss1 - ref_loss) < 1e-10) and (abs(loss2 - ref_loss) < 1e-10)
         return ok
     except Exception:
@@ -198,7 +185,7 @@ def _affinity_worker_loop(
                 loaded = _load_env_and_meta(scenario_path)
                 if loaded is not None:
                     env, meta = loaded
-                    policy = policy_cls(meta, env.action_space)
+                    policy = policy_cls(meta, env.action_spec())
                     if env_cache_size > 0:
                         while len(env_cache) >= env_cache_size:
                             env_cache.popitem(last=False)
@@ -207,7 +194,7 @@ def _affinity_worker_loop(
                     env, policy = None, None
 
             if env is not None:
-                loss = _run_cached_episode(env, policy, prior, steps)
+                loss = _run_cached_episode(env, policy, prior, steps, namespace)
             else:
                 res = run_scenario(
                     scenario_path, namespace, prior, online_id=True, primal_dual=True, num_steps=steps
