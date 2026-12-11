@@ -34,6 +34,20 @@ MODES = ("baseline", "online_only", "offline_only", "full_hybrid")
 _WORKER_NAMESPACE: dict[str, Any] | None = None
 
 
+def _load_evaluation_policy_namespace() -> dict[str, Any]:
+    run_type_var = "KAGGLE_KERNEL_RUN_TYPE"
+    previous_run_type = os.environ.get(run_type_var)
+    os.environ[run_type_var] = "Interactive"
+    try:
+        # The evaluator uses the notebook policy, not its inference-server entry point.
+        return load_policy_namespace()
+    finally:
+        if previous_run_type is None:
+            os.environ.pop(run_type_var, None)
+        else:
+            os.environ[run_type_var] = previous_run_type
+
+
 def _worker_init() -> None:
     global _WORKER_NAMESPACE
     for thread_var in (
@@ -44,7 +58,7 @@ def _worker_init() -> None:
         "NUMBA_NUM_THREADS",
     ):
         os.environ[thread_var] = "1"
-    _WORKER_NAMESPACE = load_policy_namespace()
+    _WORKER_NAMESPACE = _load_evaluation_policy_namespace()
 
 
 def _discover_heldout(scenarios_root: Path) -> list[Path]:
@@ -155,7 +169,7 @@ def _repeat_determinism_check(
     prior: dict[str, np.ndarray] | None,
     mode: str,
 ) -> dict[str, Any]:
-    namespace = load_policy_namespace()
+    namespace = _load_evaluation_policy_namespace()
     online_id = mode in {"online_only", "full_hybrid"}
     primal_dual = mode in {"online_only", "full_hybrid"}
     first = run_scenario(
